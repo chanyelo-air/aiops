@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ops-agent
+  namespace: kube-system
+  labels:
+    app: ops-agent
+spec:
+  selector:
+    matchLabels:
+      app: ops-agent
+  template:
+    metadata:
+      labels:
+        app: ops-agent
+    spec:
+      # === 关键配置开始 ===
+      hostPID: true      # 允许容器看到宿主机的进程 (用于 nsenter -t 1)
+      hostNetwork: true  # 使用宿主机网络 (直接上报 IP 更准确)
+      # === 关键配置结束 ===
+
+      containers:
+      - name: agent
+        # 替换为你刚才构建的镜像地址
+        image: registry.cn-shanghai.aliyuncs.com/calico_k8s/agent:V1
+        imagePullPolicy: IfNotPresent
+
+        # 必须开启特权模式，否则 nsenter 无法进入 mount namespace
+        securityContext:
+          privileged: true
+
+        env:
+          # 配置你的 Django 服务端地址
+          - name: SERVER_URL
+            value: "http://192.168.1.100:8000/cmdb/api/report/"
+
+          # 填入数据库中 K8sCluster 表对应的 Token
+          - name: CLUSTER_TOKEN
+            value: "your-cluster-token-here"
+
+          # 自动获取当前节点名称
+          - name: NODE_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: spec.nodeName
+
+          # 自动获取当前节点 IP
+          - name: NODE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+
+        resources:
+          limits:
+            cpu: 200m
+            memory: 200Mi
+          requests:
+            cpu: 50m
+            memory: 50Mi

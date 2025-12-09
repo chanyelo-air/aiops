@@ -65,6 +65,25 @@ def get_pod_events(core_v1, pod_name, namespace):
         return f"获取事件失败: {str(e)}"
 
 
+def get_node_events(core_v1, node_name):
+    """
+    获取与该 Node 相关的 K8s 事件 (用于分析节点故障)
+    """
+    try:
+        # field_selector 过滤只属于该 Node 的事件
+        events = core_v1.list_event_for_all_namespaces(
+            field_selector=f"involvedObject.name={node_name},involvedObject.kind=Node"
+        )
+        event_msgs = []
+        for e in events.items:
+            # 格式：[Type] Reason: Message
+            event_msgs.append(f"[{e.type}] {e.reason}: {e.message}")
+
+        return "\n".join(event_msgs) if event_msgs else "无异常事件"
+    except Exception as e:
+        return f"获取节点事件失败: {str(e)}"
+
+
 def get_java_thread_dump(core_v1, pod_name, namespace):
     """
     尝试进入 Pod 执行 jstack (用于 Java 死锁/卡顿分析)

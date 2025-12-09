@@ -1,0 +1,106 @@
+{% extends 'base.html' %}
+{% block content %}
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+<style>
+    .comp-card { text-align: center; padding: 15px; border-radius: 8px; background: #fff; border: 1px solid #eee; margin-bottom: 20px; transition: 0.3s; }
+    .comp-card:hover { transform: translateY(-5px); box-shadow: 0 5px 15px rgba(0,0,0,0.1); }
+    .comp-icon { font-size: 24px; margin-bottom: 10px; display: block; }
+    .status-Healthy { color: #28a745; } .status-Unhealthy { color: #dc3545; } .status-Unknown { color: #ffc107; }
+</style>
+
+<div class="row mb-3">
+    <div class="col-12">
+        <div class="card shadow-none border-0 bg-transparent">
+            <div class="card-body p-0 d-flex justify-content-between align-items-center">
+                <h4 class="m-0 text-dark"><i class="fas fa-heartbeat text-danger mr-2"></i>集群健康看板</h4>
+                <div class="form-inline">
+                    <select class="form-control" onchange="location.href='?cluster_id='+this.value">
+                        {% for c in clusters %}
+                        <option value="{{ c.id }}" {% if current_cluster.id == c.id %}selected{% endif %}>{{ c.name }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row mb-4">
+    <div class="col-md-3">
+        <div class="info-box bg-info mb-3">
+            <span class="info-box-icon"><i class="fas fa-server"></i></span>
+            <div class="info-box-content">
+                <span class="info-box-text">Nodes</span>
+                <span class="info-box-number">{{ node_stats.ready }} / {{ node_stats.total }} Ready</span>
+            </div>
+        </div>
+        <button class="btn btn-block btn-outline-primary font-weight-bold" onclick="diagnoseCluster()">
+            <i class="fas fa-user-md mr-2"></i>AI 全景诊断
+        </button>
+    </div>
+    
+    <div class="col-md-9">
+        <div class="row">
+            {% for name, info in components.items %}
+            <div class="col">
+                <div class="comp-card" style="border-top: 3px solid {% if info.status == 'Healthy' %}#28a745{% else %}#dc3545{% endif %};">
+                    <i class="comp-icon fas fa-cube status-{{ info.status }}"></i>
+                    <div class="font-weight-bold">{{ name }}</div>
+                    <div class="small mt-1 status-{{ info.status }}">{{ info.msg }}</div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+</div>
+
+<div class="card card-warning card-outline">
+    <div class="card-header"><h3 class="card-title"><i class="fas fa-bell"></i> 近期告警事件</h3></div>
+    <div class="card-body table-responsive p-0" style="height: 300px;">
+        <table class="table table-head-fixed text-nowrap">
+            <thead><tr><th>Time</th><th>Object</th><th>Reason</th><th>Message</th></tr></thead>
+            <tbody>
+                {% for w in warnings %}
+                <tr>
+                    <td>{{ w.last_timestamp|default:w.event_time|date:"H:i:s" }}</td>
+                    <td>{{ w.involved_object.kind }}:{{ w.involved_object.name }}</td>
+                    <td><span class="badge badge-warning">{{ w.reason }}</span></td>
+                    <td class="text-wrap" style="max-width: 500px;">{{ w.message }}</td>
+                </tr>
+                {% empty %}<tr><td colspan="4" class="text-center text-muted">无告警</td></tr>{% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="modal fade" id="clusterModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-primary"><h5 class="modal-title text-white">AI 集群诊断</h5><button class="close text-white" data-dismiss="modal">&times;</button></div>
+            <div class="modal-body">
+                <select id="modelSelect" class="form-control mb-3">
+                    {% for m in ai_models %}<option value="{{ m.id }}">{{ m.name }}</option>{% endfor %}
+                </select>
+                <div id="loading" class="text-center py-4" style="display:none;"><div class="spinner-border text-primary"></div><p>正在分析...</p></div>
+                <div id="content" class="markdown-body" style="display:none;"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+function diagnoseCluster() {
+    $('#clusterModal').modal('show'); $('#content').hide(); $('#loading').show();
+    $.ajax({
+        url: '{% url "k8s_cluster_diagnose" %}', type: 'POST',
+        data: { cluster_id: "{{ current_cluster.id }}", model_id: $('#modelSelect').val() },
+        headers: {'X-CSRFToken': '{{ csrf_token }}'},
+        success: function(res) {
+            $('#loading').hide();
+            $('#content').html(res.status ? marked.parse(res.analysis) : res.msg).show();
+        }
+    });
+}
+</script>
+{% endblock %}

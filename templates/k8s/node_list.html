@@ -1,0 +1,214 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+<style>
+    .node-name { font-weight: 600; color: #333; }
+    .node-ip { font-size: 12px; color: #999; }
+    .markdown-body { font-size: 14px; line-height: 1.6; }
+    .markdown-body pre { background: #f8f9fa; padding: 10px; border-radius: 4px; border: 1px solid #eee; }
+</style>
+
+<div class="row mb-3">
+    <div class="col-12">
+        <div class="card shadow-none border-0 bg-transparent">
+            <div class="card-body p-0 d-flex justify-content-between align-items-center">
+                <h4 class="m-0 text-dark">
+                    <i class="fas fa-server text-primary mr-2"></i>
+                    集群节点 (Nodes)
+                    {% if current_cluster %}
+                        <small class="text-muted ml-2">({{ current_cluster.name }})</small>
+                    {% endif %}
+                </h4>
+                
+                <div class="form-inline">
+                    <label class="mr-2 text-muted font-weight-normal">切换集群：</label>
+                    <select class="form-control" onchange="location.href='?cluster_id='+this.value" style="min-width: 150px;">
+                        {% for c in clusters %}
+                            <option value="{{ c.id }}" {% if current_cluster and current_cluster.id == c.id %}selected{% endif %}>
+                                {{ c.name }}
+                            </option>
+                        {% empty %}
+                            <option disabled>暂无集群</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if error %}
+<div class="alert alert-danger alert-dismissible">
+    <button type="button" class="close" data-dismiss="alert">×</button>
+    <i class="icon fas fa-ban"></i> {{ error }}
+</div>
+{% endif %}
+
+<div class="card card-primary card-outline">
+    <div class="card-header">
+        <h3 class="card-title">节点状态概览</h3>
+        <div class="card-tools">
+            <span class="badge badge-light">Total: {{ nodes|length }}</span>
+        </div>
+    </div>
+    
+    <div class="card-body table-responsive p-0">
+        <table class="table table-hover text-nowrap table-striped">
+            <thead>
+                <tr>
+                    <th>名称 / IP</th>
+                    <th>角色 (Role)</th>
+                    <th>状态 (Status)</th>
+                    <th>版本 (Kubelet/OS)</th>
+                    <th>运行时间</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for n in nodes %}
+                <tr>
+                    <td>
+                        <div class="node-name">{{ n.name }}</div>
+                        <div class="node-ip"><i class="fas fa-network-wired"></i> {{ n.ip }}</div>
+                    </td>
+                    <td>
+                        {% if n.role == 'Master' %}
+                            <span class="badge badge-purple">Master</span>
+                        {% else %}
+                            <span class="badge badge-info">Worker</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if n.status == 'Ready' %}
+                            <span class="badge badge-success">Ready</span>
+                        {% else %}
+                            <span class="badge badge-danger">NotReady</span>
+                            {% if n.reason %}
+                                <div class="text-danger text-xs mt-1">{{ n.reason }}</div>
+                            {% endif %}
+                        {% endif %}
+                    </td>
+                    <td>
+                        <div style="font-size: 13px;">{{ n.version }}</div>
+                        <div class="text-muted text-xs">{{ n.os|truncatechars:25 }}</div>
+                    </td>
+                    <td class="text-muted text-sm">
+                        {{ n.age|date:"Y-m-d H:i" }}
+                    </td>
+                    <td>
+                        <button class="btn btn-xs btn-outline-primary" onclick="diagnoseNode('{{ n.name }}', '{{ n.ip }}')">
+                            <i class="fas fa-user-md"></i> 深度诊断
+                        </button>
+                    </td>
+                </tr>
+                {% empty %}
+                <tr>
+                    <td colspan="6" class="text-center py-5 text-muted">
+                        {% if error %}
+                            <i class="fas fa-unlink fa-3x mb-3"></i><br>连接失败或未配置集群
+                        {% else %}
+                            <i class="fas fa-box-open fa-3x mb-3"></i><br>未找到节点信息
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="modal fade" id="nodeModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-primary">
+                <h5 class="modal-title text-white">
+                    <i class="fas fa-microchip mr-1"></i> 节点故障深度分析
+                </h5>
+                <button type="button" class="close text-white" data-dismiss="modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label class="small text-muted">选择分析模型：</label>
+                    <select id="nodeModelSelect" class="form-control form-control-sm">
+                        {% for m in ai_models %}
+                        <option value="{{ m.id }}">{{ m.name }} ({{ m.model_name }})</option>
+                        {% empty %}
+                        <option value="">未配置模型 (使用默认)</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <hr>
+                
+                <div id="nodeLoading" class="text-center py-5" style="display: none;">
+                    <div class="spinner-border text-primary" role="status"></div>
+                    <h5 class="mt-3 font-weight-light">正在进行全栈诊断...</h5>
+                    <div class="text-muted small mt-2" style="line-height: 1.8;">
+                        <div><i class="fas fa-check text-success"></i> 第一步: 拉取 K8s API 状态与事件...</div>
+                        <div><i class="fas fa-search text-info"></i> 第二步: 检索 Agent 上报的底层日志...</div>
+                        <div><i class="fas fa-brain text-purple"></i> 第三步: AI 综合推理分析...</div>
+                    </div>
+                </div>
+                
+                <div id="nodeContent" class="markdown-body" style="display: none;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">关闭</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    function diagnoseNode(name, ip) {
+        // 1. 获取当前集群ID
+        const clusterId = "{{ current_cluster.id|default:'' }}";
+        if (!clusterId) {
+            alert("未选择集群");
+            return;
+        }
+
+        // 2. 初始化 UI
+        $('#nodeModal').modal('show');
+        $('#nodeContent').hide();
+        $('#nodeLoading').show();
+        
+        // 3. 获取选中的 AI 模型
+        const modelId = $('#nodeModelSelect').val();
+
+        // 4. 发送 AJAX 请求
+        $.ajax({
+            url: '{% url "k8s_node_diagnose" %}', // 对应 views.k8s_node_diagnose
+            type: 'POST',
+            data: { 
+                'cluster_id': clusterId,
+                'node_name': name,
+                'node_ip': ip,
+                'model_id': modelId 
+            },
+            headers: {'X-CSRFToken': '{{ csrf_token }}'},
+            
+            success: function(res) {
+                $('#nodeLoading').hide();
+                if(res.status) {
+                    // 渲染 Markdown
+                    $('#nodeContent').html(marked.parse(res.analysis)).show();
+                } else {
+                    $('#nodeContent').html(
+                        '<div class="alert alert-danger"><h5><i class="icon fas fa-ban"></i> 分析失败</h5>' + 
+                        res.msg + '</div>'
+                    ).show();
+                }
+            },
+            
+            error: function(xhr) {
+                $('#nodeLoading').hide();
+                $('#nodeContent').html(
+                    '<div class="alert alert-danger">网络请求错误 (' + xhr.status + ')</div>'
+                ).show();
+            }
+        });
+    }
+</script>
+{% endblock %}

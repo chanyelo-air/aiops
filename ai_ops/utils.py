@@ -31,7 +31,7 @@ def get_ai_client(model_id=None):
             api_key=ai_conf.api_key,
             base_url=ai_conf.base_url,
             timeout=120.0,  # <--- 强制 120秒超时，防止死等
-            max_retries=2  # <--- 失败后只重试1次，不要一直试
+            max_retries=2  # <--- 失败后只重试2次，不要一直试
         )
         return client, ai_conf.model_name, ""
 

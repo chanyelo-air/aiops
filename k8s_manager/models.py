@@ -1,17 +1,46 @@
 from django.db import models
-from fernet_fields import EncryptedTextField  # 使用加密字段存储敏感的 KubeConfig
+from fernet_fields import EncryptedTextField
+import uuid
 
 
 class K8sCluster(models.Model):
     """K8s 集群配置"""
-    name = models.CharField("集群名称", max_length=50, unique=True, help_text="例如: 生产环境-北京")
-    # 存储完整的 kubeconfig.yaml 文件内容
-    kubeconfig = EncryptedTextField("KubeConfig内容", help_text="请粘贴 ~/.kube/config 的完整内容")
-    version = models.CharField("K8s版本", max_length=20, blank=True)
-    node_count = models.IntegerField("节点数", default=0)
-    status = models.CharField("状态", max_length=20, default="Unknown")  # Active / Error
+    name = models.CharField("集群名称", max_length=50, unique=True)
+    kubeconfig = EncryptedTextField("KubeConfig")
+    version = models.CharField("版本", max_length=20, blank=True)
 
-    created_at = models.DateTimeField(auto_now_add=True)
+    # 用于 Agent 认证的 Token (自动生成)
+    token = models.CharField("Agent Token", max_length=64, blank=True, unique=True)
+
+    def save(self, *args, **kwargs):
+        if not self.token:
+            self.token = uuid.uuid4().hex
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.name
+
+
+class NodeSnapshot(models.Model):
+    """
+    节点健康快照 (由 Agent 主动上报)
+    解决内网节点无法 SSH 的问题，缓存底层日志供 AI 分析
+    """
+    cluster_token = models.CharField(max_length=64, db_index=True)
+    node_name = models.CharField(max_length=100)
+    node_ip = models.CharField(max_length=50)
+
+    # 关键组件日志 (Agent 抓取的 journalctl)
+    kubelet_log = models.TextField("Kubelet日志", blank=True)
+    proxy_log = models.TextField("Proxy日志", blank=True)
+    runtime_status = models.TextField("运行时状态", blank=True)  # docker/containerd status
+
+    # 基础监控
+    cpu_usage = models.FloatField(default=0)
+    mem_usage = models.FloatField(default=0)
+    disk_usage = models.FloatField(default=0)
+
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('cluster_token', 'node_name')

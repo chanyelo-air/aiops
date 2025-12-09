@@ -10,8 +10,11 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/admin-lte@3.2/dist/css/adminlte.min.css">
 
   <style>
+      /* 侧边栏样式微调 */
       .nav-sidebar .nav-item > .nav-link { margin-bottom: 0.2rem; }
+      /* 消息提示框样式 */
       .alert-dismissible { margin-bottom: 1rem; }
+      /* Markdown 内容基础样式 (用于 AI 回复) */
       .markdown-body { font-size: 14px; line-height: 1.6; }
       .markdown-body pre { background: #f4f4f4; padding: 10px; border-radius: 4px; }
   </style>
@@ -41,9 +44,11 @@
         <div class="dropdown-menu dropdown-menu-lg dropdown-menu-right">
           <span class="dropdown-header">账户设置</span>
           <div class="dropdown-divider"></div>
+
           <a href="{% url 'change_own_password' %}" class="dropdown-item">
             <i class="fas fa-lock mr-2 text-muted"></i> 修改密码
           </a>
+
           <div class="dropdown-divider"></div>
           <a href="{% url 'logout' %}" class="dropdown-item text-danger">
             <i class="fas fa-sign-out-alt mr-2"></i> 退出登录
@@ -66,7 +71,8 @@
 
           <li class="nav-item">
             <a href="/" class="nav-link {% if request.path == '/' %}active{% endif %}">
-              <i class="nav-icon fas fa-tachometer-alt"></i><p>仪表盘</p>
+              <i class="nav-icon fas fa-tachometer-alt"></i>
+              <p>仪表盘</p>
             </a>
           </li>
 
@@ -81,6 +87,7 @@
                   <i class="far fa-circle nav-icon"></i><p>主机列表</p>
                 </a>
               </li>
+
               <li class="nav-item">
                 <a href="{% url 'java_ops_index' %}" class="nav-link {% if 'java/ops' in request.path %}active{% endif %}">
                     <i class="fab fa-java nav-icon"></i><p>Java 应用诊断</p>
@@ -108,10 +115,12 @@
                 <p>K8s 容器管理 <i class="right fas fa-angle-left"></i></p>
             </a>
             <ul class="nav nav-treeview">
-                <li class="nav-item"><a href="{% url 'k8s_pod_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>Pod 容器</p></a></li>
+                <li class="nav-item"><a href="{% url 'k8s_cluster_dashboard' %}" class="nav-link {% if 'dashboard' in request.path %}active{% endif %}"><i class="fas fa-heartbeat nav-icon text-danger"></i><p>集群健康看板</p></a></li>
+                <li class="nav-item"><a href="{% url 'k8s_node_list' %}" class="nav-link {% if '/nodes/' in request.path %}active{% endif %}"><i class="fas fa-server nav-icon"></i><p>集群节点 (Nodes)</p></a></li>
+                <li class="nav-item"><a href="{% url 'k8s_pod_list' %}" class="nav-link {% if '/pods/' in request.path %}active{% endif %}"><i class="far fa-circle nav-icon"></i><p>Pod 容器</p></a></li>
                 <li class="nav-item"><a href="{% url 'k8s_deployment_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>Deployment 应用</p></a></li>
-                <li class="nav-item"><a href="{% url 'k8s_daemonset_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>DaemonSet</p></a></li>
-                <li class="nav-item"><a href="{% url 'k8s_statefulset_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>StatefulSet</p></a></li>
+                <li class="nav-item"><a href="{% url 'k8s_daemonset_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>DaemonSet 守护进程</p></a></li>
+                <li class="nav-item"><a href="{% url 'k8s_statefulset_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>StatefulSet 有状态</p></a></li>
                 <li class="nav-item"><a href="{% url 'k8s_service_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>Service 服务</p></a></li>
                 <li class="nav-item"><a href="{% url 'k8s_ingress_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>Ingress 路由</p></a></li>
                 <li class="nav-item"><a href="{% url 'k8s_resource_create' %}" class="nav-link"><i class="fas fa-plus nav-icon"></i><p>创建资源 (YAML)</p></a></li>
@@ -121,18 +130,33 @@
 
           <li class="nav-item">
             <a href="{% url 'script_list' %}" class="nav-link {% if '/script/' in request.path %}active{% endif %}">
-                <i class="nav-icon fas fa-terminal"></i><p>脚本管理</p>
+                <i class="nav-icon fas fa-terminal"></i>
+                <p>脚本管理</p>
             </a>
           </li>
+
           {% if request.user.is_superuser %}
           <li class="nav-item {% if '/sys/' in request.path or '/ai/models/' in request.path %}menu-open{% endif %}">
             <a href="#" class="nav-link {% if '/sys/' in request.path or '/ai/models/' in request.path %}active{% endif %}">
-              <i class="nav-icon fas fa-cogs"></i><p>系统设置 <i class="right fas fa-angle-left"></i></p>
+              <i class="nav-icon fas fa-cogs"></i>
+              <p>系统设置 <i class="right fas fa-angle-left"></i></p>
             </a>
             <ul class="nav nav-treeview">
-              <li class="nav-item"><a href="{% url 'user_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>用户管理</p></a></li>
-              <li class="nav-item"><a href="{% url 'role_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>角色管理</p></a></li>
-              <li class="nav-item"><a href="{% url 'model_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>AI 模型配置</p></a></li>
+              <li class="nav-item">
+                <a href="{% url 'user_list' %}" class="nav-link {% if 'users' in request.path %}active{% endif %}">
+                  <i class="far fa-circle nav-icon"></i><p>用户管理</p>
+                </a>
+              </li>
+              <li class="nav-item">
+                <a href="{% url 'role_list' %}" class="nav-link {% if 'roles' in request.path %}active{% endif %}">
+                  <i class="far fa-circle nav-icon"></i><p>角色管理</p>
+                </a>
+              </li>
+              <li class="nav-item">
+                <a href="{% url 'model_list' %}" class="nav-link {% if '/ai/models/' in request.path %}active{% endif %}">
+                  <i class="far fa-circle nav-icon"></i><p>AI 模型配置</p>
+                </a>
+              </li>
             </ul>
           </li>
           {% endif %}
@@ -145,19 +169,37 @@
     <section class="content-header">
       <div class="container-fluid">
         <div class="row mb-2">
-          <div class="col-sm-6"><h1 class="m-0">{{ page_title|default:"AiOps Platform" }}</h1></div>
+          <div class="col-sm-6">
+            <h1 class="m-0">{{ page_title|default:"AiOps Platform" }}</h1>
+          </div>
+          <div class="col-sm-6">
+            <ol class="breadcrumb float-sm-right">
+              <li class="breadcrumb-item"><a href="/">首页</a></li>
+              <li class="breadcrumb-item active">{{ page_title|default:"Page" }}</li>
+            </ol>
+          </div>
         </div>
       </div>
     </section>
+
     <section class="content">
       <div class="container-fluid">
         {% if messages %}
           {% for message in messages %}
-            <div class="alert alert-{{ message.tags }} alert-dismissible fade show">
-              <button type="button" class="close" data-dismiss="alert">×</button>{{ message }}
+            <div class="alert alert-{{ message.tags }} alert-dismissible fade show" role="alert">
+              <button type="button" class="close" data-dismiss="alert" aria-hidden="true">×</button>
+              {% if message.tags == 'error' %}
+                <i class="icon fas fa-ban"></i> 错误:
+              {% elif message.tags == 'success' %}
+                <i class="icon fas fa-check"></i> 成功:
+              {% else %}
+                <i class="icon fas fa-info"></i> 提示:
+              {% endif %}
+              {{ message }}
             </div>
           {% endfor %}
         {% endif %}
+
         {% block content %}{% endblock %}
       </div>
     </section>
@@ -165,12 +207,13 @@
 
   <footer class="main-footer">
     <div class="float-right d-none d-sm-block"><b>Version</b> 2.0.0</div>
-    <strong>Copyright &copy; 2025 <a href="#">AiOps Team</a>.</strong>
+    <strong>Copyright &copy; 2025 <a href="#">AiOps Team</a>.</strong> All rights reserved.
   </footer>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.1/dist/js/bootstrap.bundle.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/admin-lte@3.2/dist/js/adminlte.min.js"></script>
+
 </body>
 </html>

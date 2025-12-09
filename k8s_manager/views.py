@@ -1,25 +1,27 @@
 import yaml
+import json
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from kubernetes import client as k8s_client
 
-from .utils import get_k8s_client, get_java_thread_dump, get_pod_events
-from .models import K8sCluster
+# 引入工具和模型
+from .utils import get_k8s_client, get_java_thread_dump, get_node_events
+from .models import K8sCluster, NodeSnapshot
 from ai_ops.models import AIModel
 from ai_ops.utils import ask_ai
 
 
-# ===========================
-# 通用辅助: 获取上下文数据
-# ===========================
+# ==========================================
+# 通用辅助: 获取 K8s 上下文
+# ==========================================
 def get_common_context(request):
     """
-    获取 K8s 上下文：Client, Cluster, Namespaces, AI Models
+    获取 Client, Cluster, Namespaces, AI Models
     """
     cluster_id = request.GET.get('cluster_id')
-    namespace = request.GET.get('namespace')  # 获取筛选的命名空间
+    namespace = request.GET.get('namespace')
 
     # get_k8s_client 返回: (CoreV1, AppsV1, NetworkingV1, error, cluster_obj)
     core_v1, apps_v1, net_v1, err, cluster = get_k8s_client(cluster_id)
@@ -27,7 +29,6 @@ def get_common_context(request):
     namespaces = []
     if core_v1:
         try:
-            # 获取当前集群的所有 Namespace 用于下拉框
             ns_list = core_v1.list_namespace().items
             namespaces = [ns.metadata.name for ns in ns_list]
         except:
@@ -39,61 +40,291 @@ def get_common_context(request):
         'net_v1': net_v1,
         'error': err,
         'current_cluster': cluster,
-        'clusters': K8sCluster.objects.all(),  # 供切换集群用
-        'namespaces': namespaces,  # 供切换命名空间用
+        'clusters': K8sCluster.objects.all(),
+        'namespaces': namespaces,
         'current_namespace': namespace,
-        'ai_models': AIModel.objects.all()  # 供 AI 功能用
+        'ai_models': AIModel.objects.all()
     }
 
 
-# ===========================
-# 1. 集群管理
-# ===========================
+# ==========================================
+# 1. 集群全景看板 (Dashboard) & AI 诊断
+# ==========================================
 @login_required
-def cluster_list(request):
-    if request.method == 'POST':
-        K8sCluster.objects.create(
-            name=request.POST.get('name'),
-            kubeconfig=request.POST.get('kubeconfig')
+def cluster_dashboard(request):
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/cluster_dashboard.html', ctx)
+
+    core_v1 = ctx['core_v1']
+    try:
+        # A. 节点统计
+        nodes = core_v1.list_node().items
+        total = len(nodes)
+        ready = sum(1 for n in nodes if any(c.type == 'Ready' and c.status == 'True' for c in n.status.conditions))
+        ctx['node_stats'] = {'total': total, 'ready': ready, 'not_ready': total - ready}
+
+        # B. 核心组件状态 (检查 kube-system Pods)
+        comp_map = {
+            'kube-apiserver': 'Unknown', 'kube-controller-manager': 'Unknown',
+            'kube-scheduler': 'Unknown', 'etcd': 'Unknown', 'coredns': 'Unknown'
+        }
+        try:
+            sys_pods = core_v1.list_namespaced_pod('kube-system').items
+            for p in sys_pods:
+                for cname in comp_map.keys():
+                    if cname in p.metadata.name:
+                        if p.status.phase == 'Running':
+                            comp_map[cname] = 'Healthy'
+                        elif comp_map[cname] != 'Healthy':
+                            comp_map[cname] = 'Unhealthy'  # 只要有一个不健康就标记
+        except:
+            pass
+        ctx['components'] = [{'name': k, 'status': v, 'msg': v} for k, v in comp_map.items()]
+
+        # C. 告警事件 (Warning)
+        events = core_v1.list_event_for_all_namespaces(limit=50).items
+        events.sort(key=lambda x: x.last_timestamp or x.event_time or x.metadata.creation_timestamp, reverse=True)
+        ctx['warnings'] = [e for e in events if e.type == 'Warning'][:20]
+
+    except Exception as e:
+        ctx['error'] = f"Dashboard Error: {str(e)}"
+
+    return render(request, 'k8s/cluster_dashboard.html', ctx)
+
+
+@login_required
+@csrf_exempt
+def k8s_cluster_diagnose(request):
+    """[AJAX] AI 集群全景诊断"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    v1, _, _, err, _ = get_k8s_client(request.POST.get('cluster_id'))
+    if err: return JsonResponse({'status': False, 'msg': err})
+
+    try:
+        nodes = v1.list_node().items
+        not_ready = [n.metadata.name for n in nodes if
+                     not any(c.type == 'Ready' and c.status == 'True' for c in n.status.conditions)]
+
+        sys_pods = v1.list_namespaced_pod('kube-system').items
+        bad_pods = [f"{p.metadata.name}({p.status.phase})" for p in sys_pods if p.status.phase != 'Running']
+
+        events = v1.list_event_for_all_namespaces(limit=50).items
+        warns = list(set([f"[{e.involved_object.kind}:{e.involved_object.name}] {e.reason}" for e in events if
+                          e.type == 'Warning']))[:15]
+
+        prompt = f"""
+        作为 K8s 架构师进行集群体检。
+        【节点】异常: {not_ready if not_ready else "无"}
+        【组件】异常(kube-system): {bad_pods if bad_pods else "无"}
+        【告警】近期 Warning: {warns if warns else "无"}
+
+        请分析：1. 健康评分(0-100) 2. 潜在风险 3. 运维建议。
+        """
+        res = ask_ai(prompt, model_id=request.POST.get('model_id'), system_role="K8s Architect")
+        return JsonResponse({'status': True, 'analysis': res.get('content', 'AI无响应')})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+# ==========================================
+# 2. 节点管理 & Agent 上报 & 节点诊断
+# ==========================================
+@login_required
+def node_list(request):
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/node_list.html', ctx)
+    try:
+        nodes = ctx['core_v1'].list_node().items
+        data = []
+        for n in nodes:
+            status = "NotReady"
+            reason = ""
+            for c in n.status.conditions:
+                if c.type == "Ready":
+                    if c.status == "True":
+                        status = "Ready"
+                    else:
+                        reason = c.message
+
+            ip = "-"
+            for addr in n.status.addresses:
+                if addr.type == "InternalIP": ip = addr.address
+
+            data.append({
+                'name': n.metadata.name, 'status': status, 'ip': ip,
+                'role': 'Master' if 'node-role.kubernetes.io/control-plane' in n.metadata.labels else 'Worker',
+                'version': n.status.node_info.kubelet_version,
+                'os': n.status.node_info.os_image,
+                'age': n.metadata.creation_timestamp,
+                'reason': reason
+            })
+        ctx['nodes'] = data
+    except Exception as e:
+        ctx['error'] = str(e)
+    return render(request, 'k8s/node_list.html', ctx)
+
+
+@csrf_exempt
+def api_node_report(request):
+    """Agent 上报接口"""
+    if request.method != 'POST': return JsonResponse({'status': False}, status=405)
+    token = request.headers.get('X-Cluster-Token')
+    if not token: return JsonResponse({'status': False, 'msg': 'Missing Token'}, status=403)
+
+    try:
+        data = json.loads(request.body)
+        NodeSnapshot.objects.update_or_create(
+            cluster_token=token, node_name=data.get('node_name'),
+            defaults={
+                'node_ip': data.get('node_ip'),
+                'kubelet_log': data.get('kubelet_log', ''),
+                'proxy_log': data.get('proxy_log', ''),
+                'runtime_status': data.get('runtime_status', ''),
+                'cpu_usage': data.get('cpu', 0), 'mem_usage': data.get('mem', 0), 'disk_usage': data.get('disk', 0),
+            }
         )
-        return redirect('k8s_cluster_list')
-    return render(request, 'k8s/cluster_list.html', {'clusters': K8sCluster.objects.all()})
+        return JsonResponse({'status': True})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)}, status=500)
 
 
 @login_required
-def cluster_delete(request, pk):
-    get_object_or_404(K8sCluster, pk=pk).delete()
-    return redirect('k8s_cluster_list')
+@csrf_exempt
+def k8s_node_diagnose(request):
+    """[AI] 节点诊断 (API状态 + Agent日志)"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    cluster_id = request.POST.get('cluster_id')
+    node_name = request.POST.get('node_name')
+
+    v1, _, _, err, cluster = get_k8s_client(cluster_id)
+    if not v1: return JsonResponse({'status': False, 'msg': err})
+
+    try:
+        # A. K8s 状态
+        node = v1.read_node(node_name)
+        conds = "\n".join([f"{c.type}={c.status} ({c.message})" for c in node.status.conditions])
+        events = get_node_events(v1, node_name)
+
+        # B. Agent 日志
+        try:
+            snap = NodeSnapshot.objects.filter(cluster_token=cluster.token, node_name=node_name).first()
+            os_logs = f"[Res] CPU:{snap.cpu_usage}% Disk:{snap.disk_usage}%\n[Kubelet]:\n{snap.kubelet_log[-1500:]}\n[Proxy]:\n{snap.proxy_log[-800:]}" if snap else "无Agent数据"
+        except:
+            os_logs = "读取Agent失败"
+
+        prompt = f"诊断K8s节点故障。\nNode:{node_name}\n【K8s状态】:\n{conds}\n【Events】:\n{events}\n【底层日志】:\n{os_logs}\n请分析NotReady原因并给出修复命令。"
+
+        res = ask_ai(prompt, model_id=request.POST.get('model_id'), system_role="K8s Expert")
+        if 'error' in res: return JsonResponse({'status': False, 'msg': res['error']})
+        return JsonResponse({'status': True, 'analysis': res['content']})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
 
 
-# ===========================
-# 2. 工作负载 (Deployment, DaemonSet, StatefulSet)
-# ===========================
+# ==========================================
+# 3. Pod 管理 (列表, 诊断, 日志, Shell)
+# ==========================================
+@login_required
+def pod_list(request):
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/pod_list.html', ctx)
+    try:
+        ns = ctx['current_namespace']
+        items = ctx['core_v1'].list_namespaced_pod(ns).items if ns else ctx[
+            'core_v1'].list_pod_for_all_namespaces().items
+        data = []
+        for p in items:
+            status = p.status.phase
+            restarts = 0
+            reason = ""
+            if p.status.container_statuses:
+                for c in p.status.container_statuses:
+                    restarts += c.restart_count
+                    if c.last_state.terminated:
+                        if c.last_state.terminated.reason == "OOMKilled":
+                            status, reason = "OOMKilled", "内存溢出"
+                        elif c.last_state.terminated.reason != "Completed":
+                            reason = c.last_state.terminated.reason
+            data.append({'name': p.metadata.name, 'namespace': p.metadata.namespace, 'ip': p.status.pod_ip,
+                         'node': p.spec.node_name, 'status': status, 'restarts': restarts,
+                         'age': p.metadata.creation_timestamp, 'reason': reason})
+        ctx['pods'] = data
+    except Exception as e:
+        ctx['error'] = str(e)
+    return render(request, 'k8s/pod_list.html', ctx)
+
+
+@login_required
+@csrf_exempt
+def k8s_diagnose(request):
+    """[AI] Pod 诊断"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+    v1, _, _, err, _ = get_k8s_client(request.POST.get('cluster_id'))
+    if err: return JsonResponse({'status': False, 'msg': err})
+
+    pod, ns = request.POST.get('pod_name'), request.POST.get('namespace')
+    try:
+        try:
+            logs = v1.read_namespaced_pod_log(pod, ns, tail_lines=300)
+        except:
+            logs = "无日志"
+        try:
+            status = str(v1.read_namespaced_pod(pod, ns).status)
+        except:
+            status = "无状态"
+
+        thread_dump = ""
+        if "Running" in status:
+            thread_dump = get_java_thread_dump(v1, pod, ns)
+
+        prompt = f"诊断K8s Pod: {pod}\nStatus:{status[:800]}\nLog:{logs[-2000:]}\nStack:{thread_dump[:2000]}\n分析OOM/死锁/异常并建议。"
+        res = ask_ai(prompt, model_id=request.POST.get('model_id'), system_role="K8s Expert")
+
+        if 'error' in res: return JsonResponse({'status': False, 'msg': res['error']})
+        return JsonResponse({'status': True, 'analysis': res['content']})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+@login_required
+@csrf_exempt
+def get_pod_log(request):
+    v1, _, _, err, _ = get_k8s_client(request.GET.get('cluster_id'))
+    if err: return JsonResponse({'status': False, 'log': err})
+    try:
+        log = v1.read_namespaced_pod_log(request.GET.get('name'), request.GET.get('namespace'), tail_lines=500)
+        return JsonResponse({'status': True, 'log': log})
+    except Exception as e:
+        return JsonResponse({'status': False, 'log': str(e)})
+
+
+@login_required
+def pod_terminal(request, pod_name):
+    if not request.GET.get('cluster_id'): return HttpResponse("Missing cluster_id", status=400)
+    return render(request, 'k8s/terminal.html', {
+        'pod_name': pod_name, 'namespace': request.GET.get('namespace'), 'cluster_id': request.GET.get('cluster_id')
+    })
+
+
+# ==========================================
+# 4. 工作负载 (Deploy, DS, STS)
+# ==========================================
 @login_required
 def deployment_list(request):
     ctx = get_common_context(request)
     if ctx['error']: return render(request, 'k8s/deployment_list.html', ctx)
-
     try:
         ns = ctx['current_namespace']
-        # 根据命名空间筛选
-        if ns:
-            items = ctx['apps_v1'].list_namespaced_deployment(ns).items
-        else:
-            items = ctx['apps_v1'].list_deployment_for_all_namespaces().items
-
-        data = [{
-            'name': d.metadata.name,
-            'namespace': d.metadata.namespace,
-            'ready': f"{d.status.ready_replicas or 0}/{d.spec.replicas}",
-            'replicas': d.spec.replicas,
-            'image': d.spec.template.spec.containers[0].image,
-            'age': d.metadata.creation_timestamp
-        } for d in items]
-        ctx['deployments'] = data
+        items = ctx['apps_v1'].list_namespaced_deployment(ns).items if ns else ctx[
+            'apps_v1'].list_deployment_for_all_namespaces().items
+        ctx['deployments'] = [{'name': d.metadata.name, 'namespace': d.metadata.namespace,
+                               'ready': f"{d.status.ready_replicas or 0}/{d.spec.replicas}",
+                               'replicas': d.spec.replicas, 'image': d.spec.template.spec.containers[0].image,
+                               'age': d.metadata.creation_timestamp} for d in items]
     except Exception as e:
         ctx['error'] = str(e)
-
     return render(request, 'k8s/deployment_list.html', ctx)
 
 
@@ -103,19 +334,12 @@ def daemonset_list(request):
     if ctx['error']: return render(request, 'k8s/daemonset_list.html', ctx)
     try:
         ns = ctx['current_namespace']
-        if ns:
-            items = ctx['apps_v1'].list_namespaced_daemon_set(ns).items
-        else:
-            items = ctx['apps_v1'].list_daemon_set_for_all_namespaces().items
-        data = [{
-            'name': d.metadata.name,
-            'namespace': d.metadata.namespace,
-            'desired': d.status.desired_number_scheduled,
-            'ready': d.status.number_ready,
-            'image': d.spec.template.spec.containers[0].image,
-            'age': d.metadata.creation_timestamp
-        } for d in items]
-        ctx['daemonsets'] = data
+        items = ctx['apps_v1'].list_namespaced_daemon_set(ns).items if ns else ctx[
+            'apps_v1'].list_daemon_set_for_all_namespaces().items
+        ctx['daemonsets'] = [
+            {'name': d.metadata.name, 'namespace': d.metadata.namespace, 'desired': d.status.desired_number_scheduled,
+             'ready': d.status.number_ready, 'image': d.spec.template.spec.containers[0].image,
+             'age': d.metadata.creation_timestamp} for d in items]
     except Exception as e:
         ctx['error'] = str(e)
     return render(request, 'k8s/daemonset_list.html', ctx)
@@ -127,18 +351,12 @@ def statefulset_list(request):
     if ctx['error']: return render(request, 'k8s/statefulset_list.html', ctx)
     try:
         ns = ctx['current_namespace']
-        if ns:
-            items = ctx['apps_v1'].list_namespaced_stateful_set(ns).items
-        else:
-            items = ctx['apps_v1'].list_stateful_set_for_all_namespaces().items
-        data = [{
-            'name': s.metadata.name,
-            'namespace': s.metadata.namespace,
-            'replicas': f"{s.status.ready_replicas or 0}/{s.spec.replicas}",
-            'image': s.spec.template.spec.containers[0].image,
-            'age': s.metadata.creation_timestamp
-        } for s in items]
-        ctx['statefulsets'] = data
+        items = ctx['apps_v1'].list_namespaced_stateful_set(ns).items if ns else ctx[
+            'apps_v1'].list_stateful_set_for_all_namespaces().items
+        ctx['statefulsets'] = [{'name': s.metadata.name, 'namespace': s.metadata.namespace,
+                                'replicas': f"{s.status.ready_replicas or 0}/{s.spec.replicas}",
+                                'image': s.spec.template.spec.containers[0].image, 'age': s.metadata.creation_timestamp}
+                               for s in items]
     except Exception as e:
         ctx['error'] = str(e)
     return render(request, 'k8s/statefulset_list.html', ctx)
@@ -147,222 +365,61 @@ def statefulset_list(request):
 @login_required
 @csrf_exempt
 def deployment_scale(request):
-    """Deployment 扩缩容接口"""
     if request.method != 'POST': return JsonResponse({'status': False})
-
-    cluster_id = request.POST.get('cluster_id')
-    _, apps_v1, _, err, _ = get_k8s_client(cluster_id)
+    _, apps_v1, _, err, _ = get_k8s_client(request.POST.get('cluster_id'))
     if err: return JsonResponse({'status': False, 'msg': err})
-
     try:
-        apps_v1.patch_namespaced_deployment_scale(
-            request.POST.get('name'),
-            request.POST.get('namespace'),
-            {'spec': {'replicas': int(request.POST.get('replicas'))}}
-        )
+        apps_v1.patch_namespaced_deployment_scale(request.POST.get('name'), request.POST.get('namespace'),
+                                                  {'spec': {'replicas': int(request.POST.get('replicas'))}})
         return JsonResponse({'status': True, 'msg': '扩缩容成功'})
     except Exception as e:
         return JsonResponse({'status': False, 'msg': str(e)})
 
 
-# ===========================
-# 3. Pod 管理 (核心: 列表, 日志, Shell, 诊断)
-# ===========================
+# ==========================================
+# 5. 集群配置 & YAML & 网络
+# ==========================================
 @login_required
-def pod_list(request):
+def cluster_list(request):
+    if request.method == 'POST':
+        K8sCluster.objects.create(name=request.POST.get('name'), kubeconfig=request.POST.get('kubeconfig'))
+        return redirect('k8s_cluster_list')
+    return render(request, 'k8s/cluster_list.html', {'clusters': K8sCluster.objects.all()})
+
+
+@login_required
+def cluster_delete(request, pk):
+    get_object_or_404(K8sCluster, pk=pk).delete()
+    return redirect('k8s_cluster_list')
+
+
+@login_required
+def resource_create(request):
     ctx = get_common_context(request)
-    if ctx['error']: return render(request, 'k8s/pod_list.html', ctx)
-
-    try:
-        ns = ctx['current_namespace']
-        if ns:
-            items = ctx['core_v1'].list_namespaced_pod(ns).items
-        else:
-            items = ctx['core_v1'].list_pod_for_all_namespaces().items
-
-        data = []
-        for p in items:
-            status = p.status.phase
-            restarts = 0
-            reason = ""
-
-            # 深度解析容器状态
-            if p.status.container_statuses:
-                for c in p.status.container_statuses:
-                    restarts += c.restart_count
-
-                    if c.state.waiting:
-                        reason = c.state.waiting.reason  # 如 CreateContainerConfigError
-                    elif c.last_state.terminated:
-                        if c.last_state.terminated.reason == "OOMKilled":
-                            status = "OOMKilled"
-                            reason = "内存溢出 (OOM)"
-                        elif c.last_state.terminated.reason != "Completed":
-                            reason = c.last_state.terminated.reason
-
-            data.append({
-                'name': p.metadata.name,
-                'namespace': p.metadata.namespace,
-                'ip': p.status.pod_ip,
-                'node': p.spec.node_name,
-                'status': status,
-                'restarts': restarts,
-                'age': p.metadata.creation_timestamp,
-                'reason': reason
-            })
-        ctx['pods'] = data
-
-    except Exception as e:
-        ctx['error'] = str(e)
-
-    return render(request, 'k8s/pod_list.html', ctx)
+    if request.method == 'POST':
+        yaml_content = request.POST.get('yaml_content')
+        v1 = ctx['core_v1']
+        if v1:
+            try:
+                from kubernetes import utils
+                for obj in yaml.safe_load_all(yaml_content):
+                    if obj: utils.create_from_dict(v1.api_client, obj)
+                ctx['create_success'] = "创建成功"
+            except Exception as e:
+                ctx['create_error'] = str(e)
+    return render(request, 'k8s/resource_create.html', ctx)
 
 
 @login_required
 @csrf_exempt
-def get_pod_log(request):
-    """获取 Pod 实时日志"""
-    core_v1, _, _, err, _ = get_k8s_client(request.GET.get('cluster_id'))
-    if err: return JsonResponse({'status': False, 'log': err})
-
-    try:
-        log = core_v1.read_namespaced_pod_log(
-            request.GET.get('name'),
-            request.GET.get('namespace'),
-            tail_lines=500
-        )
-        return JsonResponse({'status': True, 'log': log})
-    except Exception as e:
-        return JsonResponse({'status': False, 'log': str(e)})
-
-
-@login_required
-def pod_terminal(request, pod_name):
-    """WebShell 页面入口"""
-    if not request.GET.get('cluster_id'):
-        return HttpResponse("Missing cluster_id", status=400)
-
-    return render(request, 'k8s/terminal.html', {
-        'pod_name': pod_name,
-        'namespace': request.GET.get('namespace'),
-        'cluster_id': request.GET.get('cluster_id'),
-        'container': request.GET.get('container')
-    })
-
-
-@login_required
-@csrf_exempt
-def k8s_diagnose(request):
-    """
-    [通用版] AI 智能诊断 Pod (支持任意语言 + 启动失败 + 异常重启)
-    """
+def k8s_yaml_analyze(request):
     if request.method != 'POST': return JsonResponse({'status': False})
-
-    cluster_id = request.POST.get('cluster_id')
-    pod_name = request.POST.get('pod_name')
-    namespace = request.POST.get('namespace')
-    model_id = request.POST.get('model_id')
-
-    v1, _, _, err, _ = get_k8s_client(cluster_id)
-    if err: return JsonResponse({'status': False, 'msg': err})
-
-    try:
-        # 1. 获取 Pod 详细状态 (Exit Code, Reason)
-        try:
-            pod_obj = v1.read_namespaced_pod(pod_name, namespace)
-
-            # 提取容器状态摘要 (重点关注 CrashLoopBackOff 和 OOM)
-            container_states = []
-            if pod_obj.status.container_statuses:
-                for c in pod_obj.status.container_statuses:
-                    state_str = f"Container {c.name}: Ready={c.ready} Restart={c.restart_count} "
-                    if c.state.waiting:
-                        state_str += f"[Waiting] Reason={c.state.waiting.reason} Msg={c.state.waiting.message}"
-                    elif c.state.terminated:
-                        state_str += f"[Terminated] Reason={c.state.terminated.reason} ExitCode={c.state.terminated.exit_code}"
-                    elif c.state.running:
-                        state_str += "[Running]"
-
-                    if c.last_state.terminated:
-                        state_str += f" | LastDie: {c.last_state.terminated.reason} (Code {c.last_state.terminated.exit_code})"
-
-                    container_states.append(state_str)
-            status_desc = "\n".join(container_states)
-
-        except Exception as e:
-            status_desc = f"获取状态失败: {str(e)}"
-
-        # 2. 获取 K8s Events (分析启动失败、挂载失败)
-        events = get_pod_events(v1, pod_name, namespace)
-
-        # 3. 获取日志 (当前 + 上一轮)
-        logs_current = ""
-        logs_previous = ""
-
-        try:
-            logs_current = v1.read_namespaced_pod_log(pod_name, namespace, tail_lines=500)
-        except:
-            logs_current = "(无法获取当前日志)"
-
-        # 尝试获取上一轮死掉时的日志 (这对 CrashLoopBackOff 很有用)
-        try:
-            logs_previous = v1.read_namespaced_pod_log(pod_name, namespace, previous=True, tail_lines=500)
-        except:
-            logs_previous = "(无上一轮日志)"
-
-        # 4. 尝试获取 jstack (仅当是 Running 且可能是 Java 时)
-        thread_dump = ""
-        # 简单的启发式判断：如果 logs 里有 'java' 字样，或者用户没说，就试试
-        if "Running" in status_desc:
-            thread_dump = get_java_thread_dump(v1, pod_name, namespace)
-
-        # 5. 构建全能 Prompt
-        prompt = f"""
-        请作为 K8s 和全栈开发专家，深入分析以下 Pod 故障。
-
-        【基本信息】
-        Pod: {pod_name} (NS: {namespace})
-
-        【容器状态 (关键)】
-        {status_desc}
-
-        【K8s 事件 (Events - 分析启动/调度失败)】
-        {events}
-
-        【崩溃前最后日志 (Previous Logs - 分析重启原因)】
-        {logs_previous[-2000:]}
-
-        【当前运行日志 (Current Logs)】
-        {logs_current[-2000:]}
-
-        【Java 堆栈 (仅参考)】
-        {thread_dump[:1000]}
-
-        请进行深度推断并回答：
-        1. **故障定性**：
-           - 是启动失败（配置/依赖/镜像问题）？
-           - 还是运行中崩溃（代码Bug/OOM/Panic）？
-           - 还是资源不足（Evicted/Pending）？
-        2. **语言与错误识别**：
-           - 识别程序语言（Java/Go/Python/Node等）。
-           - 提取关键报错（如 Traceback, Panic, Stacktrace, Segfault, OOM）。
-        3. **根因分析**：结合 Exit Code 和日志，解释为什么会死掉。
-        4. **修复建议**：给出具体的 K8s 配置调整或代码修复建议。
-        """
-
-        # 调用 AI
-        result = ask_ai(prompt, model_id=model_id, system_role="SRE 专家")
-
-        if 'error' in result: return JsonResponse({'status': False, 'msg': result['error']})
-        return JsonResponse({'status': True, 'analysis': result['content']})
-
-    except Exception as e:
-        return JsonResponse({'status': False, 'msg': f"诊断流程异常: {str(e)}"})
+    res = ask_ai(f"审计YAML:\n{request.POST.get('yaml_content')}\n检查语法、安全、资源。", model_id=request.POST.get('model_id'),
+                 system_role="K8s Auditor")
+    if 'error' in res: return JsonResponse({'status': False, 'msg': res['error']})
+    return JsonResponse({'status': True, 'analysis': res['content']})
 
 
-# ===========================
-# 4. 网络资源 (Service, Ingress)
-# ===========================
 @login_required
 def service_list(request):
     ctx = get_common_context(request)
@@ -371,11 +428,10 @@ def service_list(request):
         ns = ctx['current_namespace']
         items = ctx['core_v1'].list_namespaced_service(ns).items if ns else ctx[
             'core_v1'].list_service_for_all_namespaces().items
-        data = [{'name': s.metadata.name, 'namespace': s.metadata.namespace, 'type': s.spec.type,
-                 'cluster_ip': s.spec.cluster_ip,
-                 'ports': ", ".join([f"{p.port}:{p.target_port}" for p in s.spec.ports]),
-                 'age': s.metadata.creation_timestamp} for s in items]
-        ctx['services'] = data
+        ctx['services'] = [{'name': s.metadata.name, 'namespace': s.metadata.namespace, 'type': s.spec.type,
+                            'cluster_ip': s.spec.cluster_ip,
+                            'ports': ", ".join([f"{p.port}:{p.target_port}" for p in s.spec.ports]),
+                            'age': s.metadata.creation_timestamp} for s in items]
     except Exception as e:
         ctx['error'] = str(e)
     return render(request, 'k8s/service_list.html', ctx)
@@ -398,38 +454,3 @@ def ingress_list(request):
     except Exception as e:
         ctx['error'] = str(e)
     return render(request, 'k8s/ingress_list.html', ctx)
-
-
-# ===========================
-# 5. 资源创建 (YAML + AI分析)
-# ===========================
-@login_required
-def resource_create(request):
-    ctx = get_common_context(request)
-    if request.method == 'POST':
-        yaml_content = request.POST.get('yaml_content')
-        v1 = ctx['core_v1']
-        if not v1:
-            ctx['create_error'] = "集群未连接"
-        else:
-            try:
-                from kubernetes import utils
-                yaml_objects = yaml.safe_load_all(yaml_content)
-                for obj in yaml_objects:
-                    if obj: utils.create_from_dict(v1.api_client, obj)
-                ctx['create_success'] = "资源创建成功！"
-            except Exception as e:
-                ctx['create_error'] = f"创建失败: {str(e)}"
-    return render(request, 'k8s/resource_create.html', ctx)
-
-
-@login_required
-@csrf_exempt
-def k8s_yaml_analyze(request):
-    """YAML 智能分析"""
-    if request.method != 'POST': return JsonResponse({'status': False})
-
-    prompt = f"审计K8s YAML:\n{request.POST.get('yaml_content')}\n检查语法、安全隐患、资源限制。"
-    res = ask_ai(prompt, model_id=request.POST.get('model_id'), system_role="K8s Auditor")
-    if 'error' in res: return JsonResponse({'status': False, 'msg': res['error']})
-    return JsonResponse({'status': True, 'analysis': res['content']})
