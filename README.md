@@ -2,7 +2,9 @@
 AiOps 是一个基于 Django + Channels 开发的现代化智能运维平台。它集成了资产管理 (CMDB)、WebSSH、Kubernetes 多集群管理、数据库审计以及强大的 AI 赋能功能（故障诊断、智能审计、代码优化）。
 
 旨在通过 AI 技术降低运维门槛，实现从“被动运维”到“智能辅助”的转型。
-
+![输入图片说明](image.png)
+![输入图片说明](image.png)
+![输入图片说明](image.png)
 ✨ 核心功能
 🤖 AI 智能运维 (AIOps)
 ```
