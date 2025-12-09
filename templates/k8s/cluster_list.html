@@ -1,0 +1,45 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="row">
+    <div class="col-md-4">
+        <div class="card card-success">
+            <div class="card-header"><h3 class="card-title">添加 K8s 集群</h3></div>
+            <form method="post">
+                {% csrf_token %}
+                <div class="card-body">
+                    <div class="form-group">
+                        <label>集群名称</label>
+                        <input name="name" class="form-control" placeholder="Dev / Prod" required>
+                    </div>
+                    <div class="form-group">
+                        <label>KubeConfig 内容</label>
+                        <textarea name="kubeconfig" class="form-control" rows="10" placeholder="粘贴 ~/.kube/config 内容" required style="font-family:monospace; font-size:12px;"></textarea>
+                        <small class="text-muted">请确保服务端能访问该集群 API Server</small>
+                    </div>
+                </div>
+                <div class="card-footer"><button type="submit" class="btn btn-success">保存</button></div>
+            </form>
+        </div>
+    </div>
+    <div class="col-md-8">
+        <div class="card">
+            <div class="card-header"><h3 class="card-title">集群列表</h3></div>
+            <div class="card-body p-0">
+                <table class="table">
+                    <thead><tr><th>ID</th><th>名称</th><th>状态</th><th>操作</th></tr></thead>
+                    <tbody>
+                        {% for c in clusters %}
+                        <tr>
+                            <td>{{ c.id }}</td>
+                            <td><strong>{{ c.name }}</strong></td>
+                            <td><span class="badge badge-success">Active</span></td>
+                            <td><a href="{% url 'k8s_cluster_delete' c.id %}" class="text-danger" onclick="return confirm('删？')">移除</a></td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

@@ -1,0 +1,396 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.4.3/dist/echarts.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+<style>
+    /* === 仪表盘自定义样式 === */
+    .dashboard-card { background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); height: 100%; position: relative; transition: all 0.3s; }
+    .dashboard-card:hover { box-shadow: 0 5px 15px rgba(0,0,0,0.1); }
+
+    /* 顶部指标卡片 */
+    .metric-card { padding: 20px; overflow: hidden; }
+    .metric-title { color: #666; font-size: 14px; margin-bottom: 10px; display: flex; justify-content: space-between; }
+    .metric-value { font-size: 32px; font-weight: 600; color: #333; font-family: 'Segoe UI', sans-serif; }
+    .metric-unit { font-size: 14px; color: #999; margin-left: 4px; font-weight: normal; }
+    .metric-chart { height: 40px; width: 100%; position: absolute; bottom: 0; left: 0; }
+
+    /* 状态徽章 */
+    .status-badge { font-size: 12px; padding: 2px 6px; border-radius: 4px; }
+    .status-good { color: #52c41a; background: #f6ffed; }
+    .status-warn { color: #faad14; background: #fffbe6; }
+
+    /* 卡片标题栏 */
+    .card-header-custom {
+        padding: 15px 20px; border-bottom: 1px solid #f0f0f0;
+        font-weight: 600; color: #333;
+        display: flex; justify-content: space-between; align-items: center;
+    }
+
+    /* 系统信息网格 */
+    .info-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 15px; }
+    .info-item { background: #f8f9fa; padding: 15px; border-radius: 6px; }
+    .info-label { color: #888; font-size: 12px; margin-bottom: 4px; }
+    .info-val { color: #333; font-weight: 500; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* 顶部下拉框 */
+    .server-select { border: 1px solid #d9d9d9; border-radius: 4px; padding: 5px 10px; min-width: 220px; outline: none; background: #fff; }
+
+    /* AI 结果样式 */
+    .markdown-body { font-size: 14px; line-height: 1.6; color: #333; }
+    .markdown-body p { margin-bottom: 10px; }
+    .markdown-body ul { padding-left: 20px; }
+    .markdown-body pre { background: #f4f4f4; padding: 10px; border-radius: 4px; overflow-x: auto; }
+</style>
+
+<div class="row mb-3">
+    <div class="col-12">
+        <div class="card shadow-none border-0 bg-transparent">
+            <div class="card-body p-0 d-flex justify-content-between align-items-center">
+                <h4 class="m-0 text-dark">
+                    {% if current_server_id %}
+                        <i class="fas fa-server text-primary mr-2"></i>{{ sys_info.hostname }}
+                    {% else %}
+                        <i class="fas fa-th-large text-primary mr-2"></i>集群概览
+                    {% endif %}
+                </h4>
+
+                <div class="form-inline">
+                    <label class="mr-2 text-muted font-weight-normal">监控视图：</label>
+                    <select class="server-select" onchange="window.location.href='?server_id='+this.value">
+                        <option value="" {% if not current_server_id %}selected{% endif %}>--- 集群聚合 (Cluster Avg) ---</option>
+                        {% for s in all_servers %}
+                        <option value="{{ s.id }}" {% if current_server_id == s.id %}selected{% endif %}>
+                            {{ s.hostname }} ({{ s.ip_address }})
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row mb-3">
+    <div class="col-md-3 col-sm-6">
+        <div class="dashboard-card metric-card">
+            <div class="metric-title">
+                CPU 使用率 <span class="status-badge status-good">{% if current_server_id %}Node{% else %}Avg{% endif %}</span>
+            </div>
+            <div class="metric-value">{{ metrics.cpu }}<span class="metric-unit">%</span></div>
+            <div id="spark-cpu" class="metric-chart"></div>
+        </div>
+    </div>
+
+    <div class="col-md-3 col-sm-6">
+        <div class="dashboard-card metric-card">
+            <div class="metric-title">
+                内存使用率 <span class="status-badge status-warn">{% if current_server_id %}Node{% else %}Avg{% endif %}</span>
+            </div>
+            <div class="metric-value">{{ metrics.mem }}<span class="metric-unit">%</span></div>
+            <div id="spark-mem" class="metric-chart"></div>
+        </div>
+    </div>
+
+    <div class="col-md-3 col-sm-6">
+        <div class="dashboard-card metric-card">
+            <div class="metric-title">
+                系统健康度 <span class="status-badge status-good">Score</span>
+            </div>
+            <div class="metric-value">{{ metrics.health }}<span class="metric-unit">分</span></div>
+            <div id="spark-health" class="metric-chart"></div>
+        </div>
+    </div>
+
+    <div class="col-md-3 col-sm-6">
+        <a href="{% url 'server_list' %}" style="text-decoration: none;">
+            <div class="dashboard-card metric-card" style="cursor: pointer;">
+                <div class="metric-title">
+                    在线服务器 <span class="status-badge status-good">Running</span>
+                </div>
+                <div class="metric-value">
+                    {{ running_count }} <span style="font-size:16px; color:#999;">/ {{ server_count }}</span>
+                </div>
+                <div style="height: 4px; background: #f0f0f0; position: absolute; bottom: 0; left: 0; width: 100%;">
+                    <div style="height: 100%; background: #52c41a; width: {{ metrics.online_rate }}%;"></div>
+                </div>
+            </div>
+        </a>
+    </div>
+</div>
+
+<div class="row mb-3">
+    <div class="col-md-6">
+        <div class="dashboard-card">
+            <div class="card-header-custom">
+                <span><i class="fas fa-info-circle text-muted mr-1"></i> 系统详细信息</span>
+
+                {% if current_server_id %}
+                <button class="btn btn-sm btn-outline-primary" onclick="openDiagnoseModal()">
+                    <i class="fas fa-user-md mr-1"></i>AI 智能诊断
+                </button>
+                {% else %}
+                <span class="badge badge-light text-muted font-weight-normal">切换到单机视图可使用诊断</span>
+                {% endif %}
+            </div>
+            <div class="card-body">
+                <div class="info-grid">
+                    <div class="info-item">
+                        <div class="info-label">主机名</div>
+                        <div class="info-val" title="{{ sys_info.hostname }}">{{ sys_info.hostname }}</div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">操作系统</div>
+                        <div class="info-val" title="{{ sys_info.os }}">{{ sys_info.os }}</div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">CPU 规格 / 架构</div>
+                        <div class="info-val" title="{{ sys_info.cpu_model }}">{{ sys_info.cpu_model }}</div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">IP 地址</div>
+                        <div class="info-val">{{ sys_info.ip|default:'-' }}</div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">运行状态 / 核心数</div>
+                        <div class="info-val">
+                            <i class="fas fa-circle text-success" style="font-size: 8px;"></i> {{ sys_info.uptime }}
+                            / {{ sys_info.cores }} Cores
+                        </div>
+                    </div>
+                    <div class="info-item">
+                        <div class="info-label">
+                            {% if current_server_id %}
+                                平均负载 (Load 1min)
+                            {% else %}
+                                集群平均负载 (Avg Load)
+                            {% endif %}
+                        </div>
+                        <div class="info-val">
+                            {{ sys_info.load }}
+                            {% if not current_server_id %}
+                                <small class="text-muted" style="font-weight:normal;">(均值)</small>
+                            {% endif %}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-3">
+        <div class="dashboard-card">
+            <div class="card-header-custom">实时负载 (Load)</div>
+            <div class="card-body d-flex justify-content-center align-items-center" style="height: 200px;">
+                <div id="chart-load" style="width: 100%; height: 100%;"></div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-3">
+        <div class="dashboard-card">
+            <div class="card-header-custom">磁盘使用率 (Disk /)</div>
+            <div class="card-body d-flex justify-content-center align-items-center" style="height: 200px;">
+                <div id="chart-disk" style="width: 100%; height: 100%;"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="row">
+    <div class="col-md-6">
+        <div class="dashboard-card">
+            <div class="card-header-custom">
+                <span>资源使用趋势 (CPU & Memory)</span>
+            </div>
+            <div class="card-body">
+                <div id="chart-trend" style="width: 100%; height: 320px;"></div>
+            </div>
+        </div>
+    </div>
+    <div class="col-md-6">
+        <div class="dashboard-card">
+            <div class="card-header-custom">
+                <span>网络流量趋势 (Inbound & Outbound)</span>
+            </div>
+            <div class="card-body">
+                <div id="chart-network" style="width: 100%; height: 320px;"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="aiModal" tabindex="-1">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header bg-primary">
+                <h5 class="modal-title text-white"><i class="fas fa-robot mr-2"></i>AI 运维专家分析</h5>
+                <button type="button" class="close text-white" data-dismiss="modal"><span>&times;</span></button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label class="small text-muted">选择分析模型：</label>
+                    <select id="diagModelSelect" class="form-control form-control-sm">
+                        {% for m in ai_models %}
+                        <option value="{{ m.id }}">{{ m.name }} ({{ m.model_name }})</option>
+                        {% empty %}
+                        <option value="">未配置模型 (使用默认)</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <hr>
+
+                <div id="aiLoading" class="text-center py-4" style="display: none;">
+                    <div class="spinner-border text-primary" role="status"></div>
+                    <p class="mt-3 text-muted">正在读取监控指标并进行深度分析...</p>
+                </div>
+
+                <div id="aiContent" class="markdown-body" style="display: none; max-height: 400px; overflow-y: auto;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-primary btn-sm" onclick="startDiagnose()">开始分析</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">关闭</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    const serverId = "{{ current_server_id|default:'' }}";
+
+    // --- AI 诊断逻辑 ---
+    function openDiagnoseModal() {
+        $('#aiModal').modal('show');
+        $('#aiContent').hide();
+    }
+
+    function startDiagnose() {
+        if (!serverId) return;
+        const modelId = document.getElementById('diagModelSelect').value;
+
+        $('#aiLoading').show();
+        $('#aiContent').hide();
+
+        $.ajax({
+            url: '/ai/diagnose/' + serverId + '/',
+            type: 'POST',
+            data: { 'model_id': modelId },
+            headers: {'X-CSRFToken': '{{ csrf_token }}'},
+            success: function(res) {
+                $('#aiLoading').hide();
+                if (res.status) {
+                    $('#aiContent').html(marked.parse(res.analysis)).show();
+                } else {
+                    $('#aiContent').html('<div class="alert alert-danger">分析失败: ' + res.msg + '</div>').show();
+                }
+            },
+            error: function() {
+                $('#aiLoading').hide();
+                $('#aiContent').html('<div class="alert alert-danger">网络请求失败，请检查网络或 Key 配置</div>').show();
+            }
+        });
+    }
+
+    // --- ECharts 图表初始化 ---
+    document.addEventListener("DOMContentLoaded", function() {
+        // 数据源 (由 Django 模板注入)
+        const dates = {{ trend_dates|safe }};
+        const cpuData = {{ trend_cpu|default:"[]" }};
+        const memData = {{ trend_mem|default:"[]" }};
+        const netIn = {{ trend_net_in|default:"[]" }};
+        const netOut = {{ trend_net_out|default:"[]" }};
+        const diskData = {{ trend_disk|default:"[]" }};
+
+        // 1. 顶部迷你图 Sparklines
+        initSparkLine('spark-cpu', '#ff4d4f', cpuData);
+        initSparkLine('spark-mem', '#1890ff', memData);
+        initSparkLine('spark-health', '#52c41a', [100]); // 示例数据
+
+        // 2. 左下：资源趋势图
+        var chartTrend = echarts.init(document.getElementById('chart-trend'));
+        chartTrend.setOption({
+            tooltip: { trigger: 'axis', formatter: '{b}<br>{a0}: {c0}%<br>{a1}: {c1}%' },
+            legend: { data: ['CPU', 'Memory'], bottom: 0 },
+            grid: { left: '3%', right: '4%', bottom: '10%', top: '10%', containLabel: true },
+            xAxis: { type: 'category', boundaryGap: false, data: dates },
+            yAxis: { type: 'value', max: 100, splitLine: { lineStyle: { type: 'dashed', color: '#eee' } } },
+            series: [
+                { name: 'CPU', type: 'line', smooth: true, itemStyle: { color: '#ff4d4f' }, areaStyle: { opacity: 0.1 }, data: cpuData },
+                { name: 'Memory', type: 'line', smooth: true, itemStyle: { color: '#1890ff' }, areaStyle: { opacity: 0.1 }, data: memData }
+            ]
+        });
+
+        // 3. 右下：网络流量图
+        var chartNet = echarts.init(document.getElementById('chart-network'));
+        chartNet.setOption({
+            tooltip: { trigger: 'axis', formatter: '{b}<br>In: {c0} KB/s<br>Out: {c1} KB/s' },
+            legend: { data: ['Inbound', 'Outbound'], bottom: 0 },
+            grid: { left: '3%', right: '4%', bottom: '10%', top: '10%', containLabel: true },
+            xAxis: { type: 'category', boundaryGap: false, data: dates },
+            yAxis: { type: 'value', name: 'KB/s', splitLine: { lineStyle: { type: 'dashed', color: '#eee' } } },
+            series: [
+                { name: 'Inbound', type: 'line', smooth: true, itemStyle: { color: '#52c41a' }, areaStyle: { opacity: 0.1 }, data: netIn },
+                { name: 'Outbound', type: 'line', smooth: true, itemStyle: { color: '#faad14' }, areaStyle: { opacity: 0.1 }, data: netOut }
+            ]
+        });
+
+        // 4. 中间：负载仪表
+        var chartLoad = echarts.init(document.getElementById('chart-load'));
+        chartLoad.setOption({
+            series: [{
+                type: 'gauge',
+                max: {{ sys_info.cores }} > 0 ? {{ sys_info.cores }} : 4, // 动态最大值
+                progress: { show: true, width: 8 },
+                axisLine: { lineStyle: { width: 8 } },
+                axisTick: { show: false },
+                splitLine: { length: 5, lineStyle: { width: 1 } },
+                axisLabel: { distance: 10, fontSize: 10, color: '#999' },
+                detail: { valueAnimation: true, fontSize: 18, offsetCenter: [0, '70%'], formatter: '{value}' },
+                data: [{ value: {{ sys_info.load|default:0 }}, name: 'Load' }]
+            }]
+        });
+
+        // 5. 中间：磁盘仪表
+        var chartDisk = echarts.init(document.getElementById('chart-disk'));
+        var lastDisk = diskData.length > 0 ? diskData[diskData.length - 1] : 0;
+        chartDisk.setOption({
+            series: [{
+                type: 'gauge',
+                progress: { show: true, width: 8 },
+                axisLine: { lineStyle: { width: 8 } },
+                pointer: { show: false },
+                axisTick: { show: false },
+                splitLine: { show: false },
+                axisLabel: { show: false },
+                detail: {
+                    valueAnimation: true, fontSize: 20, offsetCenter: [0, '0%'],
+                    formatter: '{value}%',
+                    color: lastDisk > 90 ? '#ff4d4f' : '#333'
+                },
+                data: [{ value: lastDisk }],
+                itemStyle: { color: lastDisk > 90 ? '#ff4d4f' : '#1890ff' }
+            }]
+        });
+
+        // 响应式调整
+        window.addEventListener('resize', function() {
+            chartTrend.resize();
+            chartNet.resize();
+            chartLoad.resize();
+            chartDisk.resize();
+        });
+    });
+
+    // 迷你图辅助函数
+    function initSparkLine(id, color, data) {
+        if (!data || data.length === 0) data = [0];
+        echarts.init(document.getElementById(id)).setOption({
+            grid: { top: 0, bottom: 0, left: 0, right: 0 },
+            xAxis: { show: false, data: data },
+            yAxis: { show: false },
+            series: [{ type: 'line', smooth: true, showSymbol: false, lineStyle: { width: 2, color: color }, areaStyle: { opacity: 0.2, color: color }, data: data }]
+        });
+    }
+</script>
+{% endblock %}

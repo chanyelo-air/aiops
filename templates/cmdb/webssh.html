@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>WebSSH | {{ server.hostname }}</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/admin-lte@3.2/dist/css/adminlte.min.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/5.15.4/css/all.min.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.1.0/css/xterm.min.css" />
+    <style>
+        body { margin: 0; padding: 0; background-color: #1e1e1e; overflow: hidden; }
+        .ssh-toolbar {
+            height: 40px; background-color: #343a40; display: flex; align-items: center; padding: 0 15px;
+            border-bottom: 1px solid #4b545c; color: #fff;
+        }
+        .server-info { font-weight: bold; margin-right: auto; }
+        .toolbar-btn {
+            background: transparent; border: 1px solid #6c757d; color: #ccc;
+            padding: 4px 10px; border-radius: 4px; cursor: pointer; font-size: 13px; margin-left: 10px;
+        }
+        .toolbar-btn:hover { background-color: #495057; color: white; }
+        #terminal { width: 100vw; height: calc(100vh - 40px); }
+    </style>
+</head>
+<body>
+    <div class="ssh-toolbar">
+        <div class="server-info">
+            <i class="fas fa-terminal"></i> {{ server.hostname }}
+        </div>
+
+        <button class="toolbar-btn" data-toggle="modal" data-target="#downloadModal">
+            <i class="fas fa-download"></i> 下载文件
+        </button>
+
+        <button class="toolbar-btn" data-toggle="modal" data-target="#uploadModal">
+            <i class="fas fa-upload"></i> 上传文件
+        </button>
+
+        <button class="toolbar-btn text-danger" onclick="window.close()">
+            <i class="fas fa-times"></i> 关闭
+        </button>
+    </div>
+
+    <div id="terminal"></div>
+
+    <div class="modal fade" id="uploadModal" tabindex="-1" style="color:#333">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header"><h5 class="modal-title">上传文件</h5><button type="button" class="close" data-dismiss="modal"><span>&times;</span></button></div>
+                <div class="modal-body">
+                    <form id="uploadForm">
+                        <div class="form-group"><label>目标目录</label><input type="text" class="form-control" id="uploadRemotePath" value="/tmp"></div>
+                        <div class="form-group"><label>文件</label><input type="file" class="form-control-file" id="fileInput"></div>
+                        <div class="progress mt-3" style="display:none;height:20px;"><div id="progressBar" class="progress-bar bg-success" style="width:0%"></div></div>
+                        <div id="uploadStatus" class="mt-2 text-sm"></div>
+                    </form>
+                </div>
+                <div class="modal-footer"><button type="button" class="btn btn-primary" onclick="uploadFile()">上传</button></div>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal fade" id="downloadModal" tabindex="-1" style="color:#333">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">下载远程文件</h5>
+                    <button type="button" class="close" data-dismiss="modal"><span>&times;</span></button>
+                </div>
+                <div class="modal-body">
+                    <div class="form-group">
+                        <label>远程文件绝对路径</label>
+                        <input type="text" class="form-control" id="downloadFilePath" placeholder="例如 /var/log/nginx/access.log">
+                        <small class="text-muted">注意：仅支持下载单个文件，不支持目录。</small>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-dismiss="modal">关闭</button>
+                    <button type="button" class="btn btn-primary" onclick="downloadFile()">下载</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.1/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xterm@5.1.0/lib/xterm.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.7.0/lib/xterm-addon-fit.min.js"></script>
+
+    <script>
+        // ... (WebSocket 和 Xterm 初始化代码与之前完全一致，此处省略以节省空间) ...
+        const term = new Terminal({cursorBlink:true,theme:{background:'#1e1e1e'}});
+        const fitAddon = new FitAddon.FitAddon();
+        term.loadAddon(fitAddon);
+        term.open(document.getElementById('terminal'));
+        fitAddon.fit();
+
+        const protocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+        const socketUrl = protocol + window.location.host + '/ws/ssh/{{ server.id }}/';
+        const socket = new WebSocket(socketUrl);
+        socket.onopen = () => { socket.send(JSON.stringify({'action':'connect'})); socket.send(JSON.stringify({'action':'resize','cols':term.cols,'rows':term.rows})); };
+        socket.onmessage = (e) => { const msg = JSON.parse(e.data); if(msg.data) term.write(msg.data); if(msg.message) term.write(msg.message); };
+        term.onData(d => socket.send(JSON.stringify({'data':d})));
+        window.onresize = () => { fitAddon.fit(); socket.send(JSON.stringify({'action':'resize','cols':term.cols,'rows':term.rows})); };
+
+        // === 上传逻辑 (简写) ===
+        function uploadFile() {
+            let file = document.getElementById('fileInput').files[0];
+            let path = document.getElementById('uploadRemotePath').value;
+            if(!file) return alert("请选文件");
+            let fd = new FormData(); fd.append('file_data', file); fd.append('remote_path', path);
+            $('.progress').show();
+            $.ajax({
+                url: '{% url "server_file_upload" server.id %}', type: 'POST', data: fd, processData:false, contentType:false,
+                xhr: function(){ var xhr = new window.XMLHttpRequest(); xhr.upload.addEventListener("progress", function(evt){
+                    if (evt.lengthComputable) $('#progressBar').width(Math.round(evt.loaded/evt.total*100)+'%'); }, false); return xhr; },
+                success: function(res) {
+                    if(res.status) {
+                        $('#uploadModal').modal('hide');
+                        term.write(`\r\n\x1b[32m[System] Upload Success: ${path}/${file.name}\x1b[0m\r\n`);
+                        // 重置进度条
+                        setTimeout(()=>{$('.progress').hide();$('#progressBar').width('0%');}, 1000);
+                    } else alert(res.msg);
+                }
+            });
+        }
+
+        // === 新增：下载逻辑 ===
+        function downloadFile() {
+            const path = document.getElementById('downloadFilePath').value.trim();
+            if (!path) {
+                alert("请输入文件路径");
+                return;
+            }
+
+            // 使用 window.open 或者 location.href 触发浏览器下载
+            // 构造下载 URL
+            const downloadUrl = `{% url 'server_file_download' server.id %}?filepath=${encodeURIComponent(path)}`;
+
+            // 隐藏模态框
+            $('#downloadModal').modal('hide');
+
+            // 在终端提示
+            term.write(`\r\n\x1b[33m[System] Downloading ${path} ...\x1b[0m\r\n`);
+
+            // 触发下载
+            // 使用 iframe 是为了避免页面跳转，体验更好
+            const iframe = document.createElement('iframe');
+            iframe.style.display = 'none';
+            iframe.src = downloadUrl;
+            document.body.appendChild(iframe);
+
+            // 简单的防抖处理，iframe添加后可以稍后移除
+            setTimeout(() => { document.body.removeChild(iframe); }, 60000);
+        }
+    </script>
+</body>
+</html>

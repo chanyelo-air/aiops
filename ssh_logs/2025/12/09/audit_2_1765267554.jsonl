@@ -1,0 +1,19 @@
+{"time": 1765267530.5457969, "data": "\r\nWelcome to Alibaba Cloud Elastic Compute Service !\r\n\r\nUpdates Information Summary: available\r\n    6 Security notice(s)\r\n        3 Important Security notice(s)\r\n        3 Moderate Security notice(s)\r\nRun \"dnf upgrade-minimal --security\" to apply all updates.More details please refer to:\r\nhttps://help.aliyun.com/document_detail/416274.html\r\nLast login: Tue Dec  9 15:58:49 2025 from 120.228.111.44\r\r\n"}
+{"time": 1765267531.3102794, "data": "\u001b]0;root@iZuf60y30h5wc2ijabanadZ:~\u0007[root@iZuf60y30h5wc2ijabanadZ ~]# "}
+{"time": 1765267532.4930785, "data": "yum makecache"}
+{"time": 1765267533.424566, "data": "\r\n"}
+{"time": 1765267534.07617, "data": "alinux3-os                        [===                         ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267534.1350114, "data": "alinux3-os                                                        57 kB/s | 3.8 kB     00:00    \r\nalinux3-updates                   [===                         ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267534.2408562, "data": "alinux3-updates                                                   49 kB/s | 4.1 kB     00:00    \r\n"}
+{"time": 1765267534.5680106, "data": "alinux3-module                    [   ===                      ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267534.6140828, "data": "alinux3-module                                                    83 kB/s | 4.2 kB     00:00    \r\nalinux3-plus                      [      ===                   ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267534.6779122, "data": "alinux3-plus                                                      51 kB/s | 3.1 kB     00:00    \r\nalinux3-plus                      [         ===                ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267535.039249, "data": "alinux3-plus                  85% [=======================-    ]  77 MB/s |  29 MB     00:00 ETA\r"}
+{"time": 1765267535.1489234, "data": "alinux3-plus                                                      71 MB/s |  33 MB     00:00    \r\n"}
+{"time": 1765267547.717597, "data": "alinux3-powertools                [            ===             ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267547.7654235, "data": "alinux3-powertools                                                64 kB/s | 3.0 kB     00:00    \r\nExtra Packages for Enterprise     [               ===          ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267547.8252075, "data": "Extra Packages for Enterprise Linux 8 - x86_64                    95 kB/s | 4.0 kB     00:00    \r\n"}
+{"time": 1765267548.1668963, "data": "Extra Packages for Enterprise     [                  ===       ] ---  B/s |   0  B     --:-- ETA\r"}
+{"time": 1765267548.2297635, "data": "Extra Packages for Enterprise Linux Modular 8 - x86_64            50 kB/s | 3.0 kB     00:00    \r\n"}
+{"time": 1765267550.2081382, "data": "Metadata cache created.\r\n"}
+{"time": 1765267550.2984068, "data": "\u001b]0;root@iZuf60y30h5wc2ijabanadZ:~\u0007[root@iZuf60y30h5wc2ijabanadZ ~]# "}

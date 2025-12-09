@@ -1,0 +1,213 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<style>
+    /* 模拟终端控制台样式 */
+    .console-box {
+        background-color: #1e1e1e;
+        color: #00ff00; /* 黑客绿 */
+        font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+        padding: 15px;
+        border-radius: 4px;
+        height: 350px;
+        overflow-y: auto;
+        white-space: pre-wrap; /* 保留换行 */
+        font-size: 13px;
+        display: none; /* 默认隐藏，执行时显示 */
+        border: 1px solid #444;
+    }
+
+    /* 选中服务器列表的高度 */
+    .server-select-box {
+        height: 150px !important;
+    }
+</style>
+
+<div class="row">
+    <div class="col-12">
+        <div class="card card-primary card-outline">
+            <div class="card-header">
+                <h3 class="card-title"><i class="fas fa-scroll"></i> 运维脚本库</h3>
+                <div class="card-tools">
+                    <a href="{% url 'script_add' %}" class="btn btn-primary btn-sm">
+                        <i class="fas fa-plus"></i> 新建脚本
+                    </a>
+                </div>
+            </div>
+
+            <div class="card-body table-responsive p-0">
+                <table class="table table-hover text-nowrap table-striped">
+                    <thead>
+                        <tr>
+                            <th style="width: 50px">ID</th>
+                            <th>脚本名称 / 描述</th>
+                            <th>类型</th>
+                            <th>创建人</th>
+                            <th>最后更新</th>
+                            <th style="width: 180px">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for s in scripts %}
+                        <tr>
+                            <td>{{ s.id }}</td>
+                            <td>
+                                <div style="font-weight: 500;">{{ s.name }}</div>
+                                {% if s.description %}
+                                <small class="text-muted">{{ s.description|truncatechars:30 }}</small>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if s.script_type == 'sh' %}
+                                    <span class="badge badge-secondary" style="background-color: #343a40;">
+                                        <i class="fas fa-terminal"></i> Shell
+                                    </span>
+                                {% else %}
+                                    <span class="badge badge-info" style="background-color: #17a2b8;">
+                                        <i class="fab fa-python"></i> Python
+                                    </span>
+                                {% endif %}
+                            </td>
+                            <td>{{ s.created_by.username }}</td>
+                            <td>{{ s.updated_at|date:"Y-m-d H:i" }}</td>
+                            <td>
+                                <button class="btn btn-success btn-xs" onclick="openRunModal({{ s.id }}, '{{ s.name }}')">
+                                    <i class="fas fa-play"></i> 执行
+                                </button>
+
+                                <a href="{% url 'script_edit' s.id %}" class="btn btn-info btn-xs">
+                                    <i class="fas fa-edit"></i>
+                                </a>
+
+                                <a href="{% url 'script_delete' s.id %}" class="btn btn-danger btn-xs" onclick="return confirm('确定要删除脚本 [{{ s.name }}] 吗？此操作不可恢复！')">
+                                    <i class="fas fa-trash"></i>
+                                </a>
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr>
+                            <td colspan="6" class="text-center py-5 text-muted">
+                                <i class="fas fa-code fa-3x mb-3 text-gray-300"></i><br>
+                                暂无脚本，请点击右上角新建
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="runModal" tabindex="-1" role="dialog" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-success">
+                <h5 class="modal-title text-white">
+                    <i class="fas fa-terminal"></i> 执行脚本: <span id="runScriptName" class="font-weight-bold"></span>
+                </h5>
+                <button type="button" class="close text-white" data-dismiss="modal" aria-label="Close">
+                    <span aria-hidden="true">&times;</span>
+                </button>
+            </div>
+
+            <div class="modal-body">
+                <div class="form-group">
+                    <label>选择目标服务器 (按住 Ctrl 可多选):</label>
+                    <select id="serverSelect" class="form-control server-select-box" multiple>
+                        {% for s in servers %}
+                            <option value="{{ s.id }}">
+                                {{ s.hostname }} ({{ s.ip_address }}) - {{ s.os_name }}
+                            </option>
+                        {% empty %}
+                            <option disabled>无在线服务器 (请先在服务器管理中添加并确保运行中)</option>
+                        {% endfor %}
+                    </select>
+                    <small class="text-muted mt-1">
+                        <i class="fas fa-info-circle"></i> 系统仅列出状态为 <b>Running</b> 的服务器。
+                    </small>
+                </div>
+
+                <div id="runOutput" class="console-box"></div>
+            </div>
+
+            <div class="modal-footer justify-content-between">
+                <div id="execStatus" class="text-muted small">等待操作...</div>
+                <div>
+                    <button type="button" class="btn btn-default" data-dismiss="modal">关闭</button>
+                    <button type="button" class="btn btn-success shadow-sm" onclick="runScript()">
+                        <i class="fas fa-bolt"></i> 立即执行
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    let currentScriptId = null;
+
+    /**
+     * 打开执行模态框
+     */
+    function openRunModal(id, name) {
+        currentScriptId = id;
+
+        // 重置界面状态
+        $('#runScriptName').text(name);
+        $('#serverSelect').val([]); // 清空选择
+        $('#runOutput').hide().text(''); // 隐藏并清空控制台
+        $('#execStatus').text('准备就绪');
+
+        // 显示模态框
+        $('#runModal').modal('show');
+    }
+
+    /**
+     * 执行脚本核心逻辑
+     */
+    function runScript() {
+        // 1. 简单校验
+        const serverIds = $('#serverSelect').val();
+
+        if (!currentScriptId) return;
+        if (!serverIds || serverIds.length === 0) {
+            alert('请至少选择一台目标服务器！');
+            return;
+        }
+
+        // 2. 更新 UI 状态
+        $('#runOutput').show().text('正在下发指令到 ' + serverIds.length + ' 台服务器，请稍候...\n----------------------------------------\n');
+        $('#execStatus').html('<i class="fas fa-spinner fa-spin"></i> 执行中...');
+
+        // 3. 发起 AJAX 请求
+        $.ajax({
+            url: '{% url "script_execute" %}',
+            type: 'POST',
+            data: {
+                'script_id': currentScriptId,
+                'server_ids': serverIds // jQuery 会自动序列化为 server_ids[]
+            },
+            headers: {'X-CSRFToken': '{{ csrf_token }}'},
+            success: function(res) {
+                $('#execStatus').text('执行完毕');
+
+                if (res.status) {
+                    // 追加日志内容
+                    $('#runOutput').append(res.log);
+                } else {
+                    $('#runOutput').append('\n[System Error]: ' + (res.msg || '未知错误'));
+                }
+
+                // 自动滚动到底部
+                const consoleBox = document.getElementById('runOutput');
+                consoleBox.scrollTop = consoleBox.scrollHeight;
+            },
+            error: function(xhr) {
+                $('#execStatus').text('请求失败');
+                $('#runOutput').append('\n[Network Error]: ' + xhr.statusText);
+            }
+        });
+    }
+</script>
+{% endblock %}

@@ -1,0 +1,193 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+<div class="row">
+    <div class="col-md-12 mb-3">
+        <div class="card card-primary card-outline">
+            <div class="card-body">
+                <div class="form-inline">
+                    <label class="mr-3"><i class="fas fa-server"></i> 选择目标 ECS：</label>
+                    <select id="serverSelect" class="form-control mr-3" style="min-width: 250px;">
+                        <option value="">-- 请选择服务器 --</option>
+                        {% for s in servers %}
+                        <option value="{{ s.id }}">{{ s.hostname }} ({{ s.ip_address }})</option>
+                        {% endfor %}
+                    </select>
+                    
+                    <button class="btn btn-primary" onclick="fetchProcesses()">
+                        <i class="fas fa-search"></i> 扫描 Java 进程
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-12">
+        <div class="card">
+            <div class="card-header bg-light">
+                <h3 class="card-title">Java 进程列表</h3>
+                <div class="card-tools">
+                    <span id="procCount" class="badge badge-primary">0</span>
+                </div>
+            </div>
+            <div class="card-body table-responsive p-0">
+                <table class="table table-hover text-nowrap">
+                    <thead>
+                        <tr>
+                            <th>PID</th>
+                            <th>User</th>
+                            <th>CPU / Mem</th>
+                            <th>启动时间</th>
+                            <th>启动命令 (Command)</th>
+                            <th>操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="procTableBody">
+                        <tr><td colspan="6" class="text-center text-muted py-4">请先选择服务器并点击扫描</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="javaModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-success">
+                <h5 class="modal-title text-white"><i class="fab fa-java mr-2"></i>JVM 深度诊断报告</h5>
+                <button type="button" class="close text-white" data-dismiss="modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label class="small text-muted">选择分析模型：</label>
+                    <select id="aiModelSelect" class="form-control form-control-sm">
+                        {% for m in ai_models %}
+                        <option value="{{ m.id }}">{{ m.name }}</option>
+                        {% empty %}
+                        <option value="">默认模型</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <hr>
+                
+                <div id="aiLoading" class="text-center py-5" style="display: none;">
+                    <div class="spinner-border text-success" role="status"></div>
+                    <p class="mt-3 text-muted font-weight-bold">正在通过 SSH 采集现场数据...</p>
+                    <p class="small text-muted">
+                        正在执行: <code>jstack</code> (堆栈), <code>jstat -gcutil</code> (GC), <code>top</code> (资源)...
+                    </p>
+                </div>
+                
+                <div id="aiContent" class="markdown-body" style="display: none;"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    let currentPid = null;
+    let currentServerId = null;
+
+    // 1. 获取进程列表
+    function fetchProcesses() {
+        const sid = $('#serverSelect').val();
+        if(!sid) { alert("请选择服务器"); return; }
+        
+        currentServerId = sid;
+        $('#procTableBody').html('<tr><td colspan="6" class="text-center"><i class="fas fa-spinner fa-spin"></i> 正在扫描...</td></tr>');
+        
+        $.ajax({
+            url: '{% url "get_java_processes" %}',
+            data: { server_id: sid },
+            success: function(res) {
+                if(res.status) {
+                    const list = res.data;
+                    $('#procCount').text(list.length);
+                    if(list.length === 0) {
+                        $('#procTableBody').html('<tr><td colspan="6" class="text-center text-muted">未发现运行中的 Java 进程</td></tr>');
+                        return;
+                    }
+                    
+                    let html = '';
+                    list.forEach(p => {
+                        html += `
+                        <tr>
+                            <td><span class="badge badge-dark">${p.pid}</span></td>
+                            <td>${p.user}</td>
+                            <td>
+                                <span class="text-danger">${p.cpu}%</span> / 
+                                <span class="text-primary">${p.mem}%</span>
+                            </td>
+                            <td>${p.start_time}</td>
+                            <td title="${p.command}" style="max-width: 300px; overflow: hidden; text-overflow: ellipsis;">
+                                ${p.command}
+                            </td>
+                            <td>
+                                <button class="btn btn-xs btn-success" onclick="openDiagnose('${p.pid}')">
+                                    <i class="fas fa-user-md"></i> 深度诊断
+                                </button>
+                            </td>
+                        </tr>
+                        `;
+                    });
+                    $('#procTableBody').html(html);
+                } else {
+                    alert(res.msg);
+                    $('#procTableBody').html('<tr><td colspan="6" class="text-center text-danger">扫描失败</td></tr>');
+                }
+            }
+        });
+    }
+
+    // 2. 打开诊断窗口
+    function openDiagnose(pid) {
+        currentPid = pid;
+        $('#javaModal').modal('show');
+        $('#aiContent').hide();
+        // 自动开始还是手动？这里设计为自动开始，但允许换模型重试
+        startDiagnose(); 
+    }
+
+    // 3. 执行诊断
+    function startDiagnose() {
+        $('#aiLoading').show();
+        $('#aiContent').hide();
+        const modelId = $('#aiModelSelect').val();
+        
+        $.ajax({
+            url: '{% url "diagnose_java_process" %}',
+            type: 'POST',
+            data: { 
+                server_id: currentServerId, 
+                pid: currentPid,
+                model_id: modelId
+            },
+            headers: {'X-CSRFToken': '{{ csrf_token }}'},
+            success: function(res) {
+                $('#aiLoading').hide();
+                if(res.status) {
+                    $('#aiContent').html(marked.parse(res.analysis)).show();
+                } else {
+                    $('#aiContent').html('<div class="alert alert-danger">' + res.msg + '</div>').show();
+                }
+            },
+            error: function() {
+                $('#aiLoading').hide();
+                $('#aiContent').html('<div class="alert alert-danger">请求超时或网络错误</div>').show();
+            }
+        });
+    }
+    
+    // 模型切换时重新分析
+    $('#aiModelSelect').change(function() {
+        if($('#aiContent').is(':visible')) {
+            if(confirm("切换模型将重新进行分析，是否继续？")) {
+                startDiagnose();
+            }
+        }
+    });
+</script>
+{% endblock %}
