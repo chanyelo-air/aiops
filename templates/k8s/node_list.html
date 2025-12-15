@@ -1,0 +1,844 @@
+{% extends 'base.html' %}
+
+{% block content %}
+
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
+
+<style>
+    /* 核心样式 */
+    .node-name { font-weight: 600; color: #333; }
+    .node-ip { font-size: 12px; color: #999; }
+    .markdown-body { font-size: 14px; line-height: 1.6; }
+    .markdown-body pre { background: #f8f9fa; padding: 10px; border-radius: 4px; border: 1px solid #eee; }
+    .dropdown-item { font-size: 13px; cursor: pointer; }
+    .dropdown-item i { width: 20px; text-align: center; }
+
+    /* 任务输出区域样式 */
+    #taskOutput {
+        background: #e9ecef !important;
+        color: #333;
+        max-height: 300px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-wrap: break-word;
+        font-size: 13px;
+        font-family: monospace;
+    }
+
+    /* 模拟 AdminLTE 的紫色 */
+    .badge-purple { background-color: #6f42c1; color: white; }
+    .text-orange { color: #fd7e14; }
+
+</style>
+
+<div class="row mb-3">
+    <div class="col-12">
+        <div class="card shadow-none border-0 bg-transparent">
+            <div class="card-body p-0 d-flex justify-content-between align-items-center">
+                <h4 class="m-0 text-dark">
+                    <i class="fas fa-server text-primary mr-2"></i>
+                    集群节点 (Nodes)
+                    {% if current_cluster %}
+                        <small class="text-muted ml-2">({{ current_cluster.name }})</small>
+                    {% endif %}
+                </h4>
+
+                <div class="form-inline">
+                    <label class="mr-2 text-muted font-weight-normal">切换集群：</label>
+                    <select class="form-control" onchange="location.href='?cluster_id='+this.value" style="min-width: 150px;">
+                        {% for c in clusters %}
+                            <option value="{{ c.id }}" {% if current_cluster and current_cluster.id == c.id %}selected{% endif %}>
+                                {{ c.name }}
+                            </option>
+                        {% empty %}
+                            <option disabled>暂无集群</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if error %}
+<div class="alert alert-danger alert-dismissible">
+    <button type="button" class="close" data-dismiss="alert">×</button>
+    <i class="icon fas fa-ban"></i> {{ error }}
+</div>
+{% endif %}
+
+<div class="card card-primary card-outline">
+    <div class="card-header">
+        <h3 class="card-title">节点状态概览</h3>
+        <div class="card-tools">
+            <button class="btn btn-sm btn-success mr-2" onclick="showAddNodeModal()">
+                <i class="fas fa-plus"></i> 扩容节点
+            </button>
+            <span class="badge badge-light">Total: {{ nodes|length }}</span>
+        </div>
+    </div>
+
+    <div class="card-body table-responsive p-0">
+        <table class="table table-hover text-nowrap table-striped">
+            <thead>
+                <tr>
+                    <th>名称 / IP</th>
+                    <th>角色 (Role)</th>
+                    <th>状态 (Status)</th>
+                    <th>版本 (Kubelet/OS)</th>
+                    <th>运行时间</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for n in nodes %}
+                <tr>
+                    <td>
+                        <div class="node-name">{{ n.name }}</div>
+                        <div class="node-ip"><i class="fas fa-network-wired"></i> {{ n.ip }}</div>
+                    </td>
+                    <td>
+                        {% if n.role == 'Master' %}
+                            <span class="badge badge-purple">Master</span>
+                        {% else %}
+                            <span class="badge badge-info">Worker</span>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if n.status == 'Ready' %}
+                            <span class="badge badge-success">Ready</span>
+                        {% else %}
+                            <span class="badge badge-danger">NotReady</span>
+                        {% endif %}
+
+                        {% if n.unschedulable %}
+                            <span class="badge badge-warning" title="禁止调度 (SchedulingDisabled)"><i class="fas fa-ban"></i> Cordoned</span>
+                        {% endif %}
+
+                        {% if n.reason %}
+                            <div class="text-danger text-xs mt-1">{{ n.reason }}</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        <div style="font-size: 13px;">{{ n.version }}</div>
+                        <div class="text-muted text-xs">{{ n.os|truncatechars:25 }}</div>
+                    </td>
+                    <td class="text-muted text-sm">
+                        {{ n.age|date:"Y-m-d H:i" }}
+                    </td>
+                    <td>
+                        <div class="btn-group">
+                            <button type="button" class="btn btn-xs btn-default dropdown-toggle" data-toggle="dropdown" aria-expanded="false">
+                                <i class="fas fa-cogs"></i> 运维
+                            </button>
+                            <div class="dropdown-menu">
+                                <a class="dropdown-item" href="javascript:void(0)" onclick="manageNode('{{ n.name }}')">
+                                    <i class="fas fa-tags text-primary"></i> 标签/污点管理
+                                </a>
+                                <div class="dropdown-divider"></div>
+
+                                <a class="dropdown-item" href="javascript:void(0)" onclick="toggleCordon('{{ n.name }}', true)">
+                                    <i class="fas fa-pause-circle text-warning"></i> 停止调度 (Cordon)
+                                </a>
+                                <a class="dropdown-item" href="javascript:void(0)" onclick="toggleCordon('{{ n.name }}', false)">
+                                    <i class="fas fa-play-circle text-success"></i> 恢复调度 (Uncordon)
+                                </a>
+                                <div class="dropdown-divider"></div>
+
+                                <a class="dropdown-item" href="javascript:void(0)" onclick="drainNode('{{ n.name }}')">
+                                    <i class="fas fa-filter text-orange"></i> 节点排水 (Drain)
+                                </a>
+                                <a class="dropdown-item" href="javascript:void(0)" onclick="deleteNode('{{ n.name }}')">
+                                    <i class="fas fa-trash-alt text-danger"></i> 节点缩容 (Delete)
+                                </a>
+                            </div>
+                        </div>
+
+                        <button class="btn btn-xs btn-outline-primary ml-1" onclick="diagnoseNode('{{ n.name }}', '{{ n.ip }}')">
+                            <i class="fas fa-user-md"></i> 诊断
+                        </button>
+                    </td>
+                </tr>
+                {% empty %}
+                <tr>
+                    <td colspan="6" class="text-center py-5 text-muted">
+                        {% if error %}
+                            <i class="fas fa-unlink fa-3x mb-3"></i><br>连接失败或未配置集群
+                        {% else %}
+                            <i class="fas fa-box-open fa-3x mb-3"></i><br>未找到节点信息
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<div class="modal fade" id="nodeModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header bg-primary">
+                <h5 class="modal-title text-white">
+                    <i class="fas fa-microchip mr-1"></i> 节点故障深度分析
+                </h5>
+                <button type="button" class="close text-white" data-dismiss="modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label class="small text-muted">选择分析模型：</label>
+                    <select id="nodeModelSelect" class="form-control form-control-sm">
+                        {% for m in ai_models %}
+                        <option value="{{ m.id }}">{{ m.name }} ({{ m.model_name }})</option>
+                        {% empty %}
+                        <option value="">未配置模型 (使用默认)</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <hr>
+
+                <div id="nodeLoading" class="text-center py-5" style="display: none;">
+                    <div class="spinner-border text-primary" role="status"></div>
+                    <h5 class="mt-3 font-weight-light">正在进行全栈诊断...</h5>
+                    <div class="text-muted small mt-2" style="line-height: 1.8;">
+                        <div><i class="fas fa-check text-success"></i> 第一步: 拉取 K8s API 状态与事件...</div>
+                        <div><i class="fas fa-search text-info"></i> 第二步: 检索 Agent 上报的底层日志...</div>
+                        <div><i class="fas fa-brain text-purple"></i> 第三步: AI 综合推理分析...</div>
+                    </div>
+                </div>
+
+                <div id="nodeContent" class="markdown-body" style="display: none;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary btn-sm" data-dismiss="modal">关闭</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="manageNodeModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">节点管理: <span id="manageNodeName" class="text-primary font-weight-bold"></span></h5>
+                <button type="button" class="close" data-dismiss="modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <form id="nodeManageForm">
+                    <h6 class="text-dark border-bottom pb-2 mb-3">
+                        <i class="fas fa-tags text-info mr-1"></i> 标签 (Labels)
+                        <button type="button" class="btn btn-xs btn-success float-right" onclick="addLabelRow()">
+                            <i class="fas fa-plus"></i> 添加
+                        </button>
+                    </h6>
+                    <div class="table-responsive mb-4" style="max-height: 200px; overflow-y: auto;">
+                        <table class="table table-sm table-bordered" id="labelsTable">
+                            <thead class="thead-light"><tr><th>Key</th><th>Value</th><th style="width:50px"></th></tr></thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+
+                    <h6 class="text-dark border-bottom pb-2 mb-3">
+                        <i class="fas fa-biohazard text-danger mr-1"></i> 污点 (Taints)
+                        <button type="button" class="btn btn-xs btn-success float-right" onclick="addTaintRow()">
+                            <i class="fas fa-plus"></i> 添加
+                        </button>
+                    </h6>
+                    <div class="table-responsive" style="max-height: 200px; overflow-y: auto;">
+                        <table class="table table-sm table-bordered" id="taintsTable">
+                            <thead class="thead-light"><tr><th>Key</th><th>Value</th><th>Effect</th><th style="width:50px"></th></tr></thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </form>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-primary" onclick="submitNodeChanges()">保存更改</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="addNodeModal" tabindex="-1">
+    <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title"><i class="fas fa-network-wired"></i> 节点扩容 (Add Node)</h5>
+                <button type="button" class="close" data-dismiss="modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div id="globalTaskStatus" style="display:none; margin-bottom: 15px;"></div>
+
+                <div class="alert alert-info">
+                    <i class="fas fa-info-circle"></i> 从 <b>CMDB 服务器资产</b> 中选择机器加入集群。
+                </div>
+
+                <form id="addNodeForm">
+                    <div class="form-group">
+                        <label class="font-weight-bold">
+                            Join Command <span class="text-danger">*</span>
+                        </label>
+                        <div class="input-group">
+                            <textarea class="form-control text-monospace" id="joinCommand" rows="3"
+                                placeholder="点击右侧按钮自动获取，或手动输入: kubeadm join ..."></textarea>
+                            <div class="input-group-append">
+                                <button class="btn btn-info" type="button" onclick="autoGetToken()" id="btnGetToken" style="width: 100px;">
+                                    <i class="fas fa-key"></i><br>自动获取
+                                </button>
+                            </div>
+                        </div>
+                        <small class="form-text text-muted">
+                            <i class="fas fa-info-circle"></i> "自动获取" 将通过 SSH 登录 Master 节点执行 <code>kubeadm token create</code>
+                        </small>
+                    </div>
+
+                    <div class="form-group bg-light p-2 border rounded">
+                        <div class="custom-control custom-switch">
+                            <input type="checkbox" class="custom-control-input" id="autoInstallEnv">
+                            <label class="custom-control-label font-weight-bold text-primary" for="autoInstallEnv">
+                                <i class="fas fa-magic"></i> 全自动安装依赖环境 (Auto Install)
+                            </label>
+                        </div>
+                        <small class="text-muted ml-4 d-block mt-1">
+                            选中后，将自动在目标机执行初始化脚本：
+                            <ul class="mb-0 pl-3">
+                                <li>关闭 Swap, Firewalld, SELinux</li>
+                                <li>加载 overlay, br_netfilter 模块 & 优化内核参数</li>
+                                <li>安装 Containerd (配置 SystemdCgroup & 阿里云镜像加速)</li>
+                                <li>安装 Kubelet, Kubeadm, Kubectl (阿里云 Yum 源)</li>
+                                <li><b>自动清理残留</b> (kubeadm reset) 以防止加入失败</li>
+                            </ul>
+                        </small>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="font-weight-bold">选择目标服务器 (CMDB)</label>
+                        <div class="table-responsive" style="max-height: 250px; overflow-y: auto;">
+                            <table class="table table-sm table-hover table-bordered" id="candidateTable">
+                                <thead class="thead-light">
+                                    <tr>
+                                        <th style="width: 40px" class="text-center">
+                                            <input type="checkbox" id="selectAllCandidates">
+                                        </th>
+                                        <th>主机名</th>
+                                        <th>IP地址</th>
+                                        <th>配置</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr><td colspan="4" class="text-center text-muted">加载中...</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </form>
+
+                <div id="addNodeResult" class="mt-3" style="display: none;"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-dismiss="modal" id="btnModalClose">关闭</button>
+                <button type="button" class="btn btn-primary" onclick="submitAddNode()" id="btnAddNodeSubmit">
+                    <i class="fas fa-play"></i> 开始扩容
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    // 轮询定时器变量
+    let statusTimer = null;
+    const GLOBAL_TASK_KEY = 'k8s_add_node_task_id'; // 全局任务ID存储键
+
+    // --- 辅助函数 ---
+    function getClusterId() {
+        const cid = "{{ current_cluster.id|default:'' }}";
+        if (!cid) { alert("未选择集群"); return null; }
+        return cid;
+    }
+
+    function getCookie(name) {
+        let cookieValue = null;
+        if (document.cookie && document.cookie !== '') {
+            const cookies = document.cookie.split(';');
+            for (let i = 0; i < cookies.length; i++) {
+                const cookie = cookies[i].trim();
+                if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                    cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                    break;
+                }
+            }
+        }
+        return cookieValue;
+    }
+    const csrftoken = getCookie('csrftoken') || "{{ csrf_token }}";
+
+    // --- 1. 诊断功能 (代码不变) ---
+    function diagnoseNode(name, ip) {
+        const clusterId = getClusterId();
+        if (!clusterId) return;
+
+        $('#nodeModal').modal('show');
+        $('#nodeContent').hide();
+        $('#nodeLoading').show();
+
+        const modelId = $('#nodeModelSelect').val();
+
+        $.ajax({
+            url: '{% url "k8s_node_diagnose" %}',
+            type: 'POST',
+            contentType: 'application/json',
+            data: JSON.stringify({
+                'cluster_id': clusterId,
+                'node_name': name,
+                'node_ip': ip,
+                'model_id': modelId
+            }),
+            headers: {'X-CSRFToken': csrftoken},
+
+            success: function(res) {
+                $('#nodeLoading').hide();
+                if(res.status) {
+                    $('#nodeContent').html(marked.parse(res.analysis)).show();
+                } else {
+                    $('#nodeContent').html(
+                        '<div class="alert alert-danger"><h5><i class="icon fas fa-ban"></i> 分析失败</h5>' +
+                        (res.msg || '未知错误') + '</div>'
+                    ).show();
+                }
+            },
+            error: function(xhr) {
+                $('#nodeLoading').hide();
+                $('#nodeContent').html('<div class="alert alert-danger">网络请求错误或后端连接失败</div>').show();
+            }
+        });
+    }
+
+    // --- 2. 节点配置管理 (代码不变) ---
+    let currentManageNode = "";
+
+    function manageNode(nodeName) {
+        const clusterId = getClusterId();
+        if (!clusterId) return;
+
+        currentManageNode = nodeName;
+        $('#manageNodeName').text(nodeName);
+        $('#labelsTable tbody').empty();
+        $('#taintsTable tbody').empty();
+        $('#manageNodeModal').modal('show');
+
+        const baseUrl = "{% url 'k8s_node_details' 'NODENAME_PLACEHOLDER' %}";
+        const finalUrl = baseUrl.replace('NODENAME_PLACEHOLDER', nodeName);
+
+        $.get(finalUrl + `?cluster_id=${clusterId}`, function(res) {
+            if (res.status) {
+                $.each(res.labels || {}, function(k, v) { addLabelRow(k, v); });
+                $.each(res.taints || [], function(i, t) { addTaintRow(t.key, t.value, t.effect); });
+            } else {
+                alert("加载失败: " + res.msg);
+                addLabelRow();
+                addTaintRow();
+            }
+        }).fail(function() {
+            addLabelRow();
+            addTaintRow();
+        });
+    }
+
+    function addLabelRow(key="", value="") {
+        const row = `
+            <tr>
+                <td><input type="text" class="form-control form-control-sm label-key" value="${key}" placeholder="Key"></td>
+                <td><input type="text" class="form-control form-control-sm label-val" value="${value}" placeholder="Value"></td>
+                <td class="text-center"><button type="button" class="btn btn-xs btn-danger" onclick="$(this).closest('tr').remove()"><i class="fas fa-trash"></i></button></td>
+            </tr>`;
+        $('#labelsTable tbody').append(row);
+    }
+
+    function addTaintRow(key="", value="", effect="NoSchedule") {
+        const effects = ['NoSchedule', 'PreferNoSchedule', 'NoExecute'];
+        let options = effects.map(e => `<option value="${e}" ${e === effect ? 'selected' : ''}>${e}</option>`).join('');
+
+        const row = `
+            <tr>
+                <td><input type="text" class="form-control form-control-sm taint-key" value="${key}" placeholder="Key"></td>
+                <td><input type="text" class="form-control form-control-sm taint-val" value="${value || ''}" placeholder="Value"></td>
+                <td><select class="form-control form-control-sm taint-effect">${options}</select></td>
+                <td class="text-center"><button type="button" class="btn btn-xs btn-danger" onclick="$(this).closest('tr').remove()"><i class="fas fa-trash"></i></button></td>
+            </tr>`;
+        $('#taintsTable tbody').append(row);
+    }
+
+    function submitNodeChanges() {
+        const clusterId = getClusterId();
+        if (!clusterId) return;
+
+        let labels = {};
+        $('#labelsTable tbody tr').each(function() {
+            let k = $(this).find('.label-key').val().trim();
+            let v = $(this).find('.label-val').val().trim();
+            if(k) labels[k] = v;
+        });
+
+        let taints = [];
+        $('#taintsTable tbody tr').each(function() {
+            let k = $(this).find('.taint-key').val().trim();
+            let v = $(this).find('.taint-val').val().trim();
+            let e = $(this).find('.taint-effect').val();
+            if(k) taints.push({key: k, value: v, effect: e});
+        });
+
+        $.ajax({
+            url: '{% url "k8s_node_update" %}',
+            type: 'POST',
+            contentType: 'application/json',
+            headers: {'X-CSRFToken': csrftoken},
+            data: JSON.stringify({
+                cluster_id: clusterId,
+                node_name: currentManageNode,
+                labels: labels,
+                taints: taints
+            }),
+            success: function(res) {
+                if (res.status) {
+                    alert("更新成功");
+                    $('#manageNodeModal').modal('hide');
+                    location.reload();
+                } else {
+                    alert("更新失败: " + res.msg);
+                }
+            }
+        });
+    }
+
+    // --- 3. 运维操作 (代码不变) ---
+    function toggleCordon(nodeName, unschedulable) {
+        const action = unschedulable ? "停止调度 (Cordon)" : "恢复调度 (Uncordon)";
+        if (!confirm(`确定要对节点 ${nodeName} 执行 [${action}] 操作吗？`)) return;
+
+        $.ajax({
+            url: '{% url "k8s_node_cordon" %}',
+            type: 'POST',
+            contentType: 'application/json',
+            headers: {'X-CSRFToken': csrftoken},
+            data: JSON.stringify({
+                cluster_id: getClusterId(),
+                node_name: nodeName,
+                unschedulable: unschedulable
+            }),
+            success: function(res) {
+                if (res.status) { alert(res.msg); location.reload(); }
+                else { alert("操作失败: " + res.msg); }
+            }
+        });
+    }
+
+    function drainNode(nodeName) {
+        if (!confirm(`【高风险】确定要排空节点 ${nodeName} 吗？\n\n这将驱逐所有 Pod (DS除外)，可能导致服务中断。`)) return;
+
+        alert("正在后台执行排水操作，请稍候...");
+
+        $.ajax({
+            url: '{% url "k8s_node_drain" %}',
+            type: 'POST',
+            contentType: 'application/json',
+            headers: {'X-CSRFToken': csrftoken},
+            data: JSON.stringify({
+                cluster_id: getClusterId(),
+                node_name: nodeName
+            }),
+            success: function(res) {
+                if (res.status) { alert(res.msg); location.reload(); }
+                else { alert("排水失败: " + res.msg); if(res.details) console.log(res.details); }
+            },
+            error: function() { alert("请求超时，请检查控制台或稍后查看节点状态。"); }
+        });
+    }
+
+    function deleteNode(nodeName) {
+        if (!confirm(`【极高风险】确定要将节点 ${nodeName} 从集群中移除吗？\n\n请确保该节点已完成排水(Drain)，否则数据可能丢失！`)) return;
+        if (!confirm(`再次确认：永久删除节点 ${nodeName}？`)) return;
+
+        $.ajax({
+            url: '{% url "k8s_node_delete" %}',
+            type: 'POST',
+            contentType: 'application/json',
+            headers: {'X-CSRFToken': csrftoken},
+            data: JSON.stringify({
+                cluster_id: getClusterId(),
+                node_name: nodeName
+            }),
+            success: function(res) {
+                if (res.status) { alert(res.msg); location.reload(); }
+                else { alert("删除失败: " + res.msg); }
+            }
+        });
+    }
+
+    // --- 4. 节点扩容 (Add Node) ---
+    function showAddNodeModal() {
+        const clusterId = getClusterId();
+        if (!clusterId) return;
+
+        $('#addNodeModal').modal('show');
+        $('#addNodeResult').hide().empty();
+        $('#joinCommand').val('');
+
+        if (statusTimer) clearInterval(statusTimer);
+
+        // 恢复初始 UI 状态
+        $('#btnAddNodeSubmit').prop('disabled', false).html('<i class="fas fa-play"></i> 开始扩容').show();
+        $('#addNodeForm').show(); // 确保表单可见
+
+        // 确保“关闭”按钮恢复默认行为
+        const $closeBtn = $('#btnModalClose');
+        $closeBtn.text('关闭').removeClass('btn-success btn-danger btn-info');
+        $closeBtn.attr('data-dismiss', 'modal').addClass('btn-secondary'); // 恢复 data-dismiss 属性
+        $closeBtn.off('click'); // 移除可能残留的刷新事件
+
+        $('#autoInstallEnv').prop('checked', false);
+        loadCandidates(clusterId);
+
+        // 【关键】: 如果存在后台任务，加载任务状态并替换表单
+        checkAndLoadBackgroundTask();
+    }
+
+    // 【新增】: 检查并加载后台任务状态
+    function checkAndLoadBackgroundTask() {
+        const taskId = localStorage.getItem(GLOBAL_TASK_KEY);
+        if (taskId) {
+            // 隐藏表单
+            $('#addNodeForm').hide();
+            // 显示任务执行中 UI
+            $('#addNodeResult').show().html(`
+                <div class="alert alert-warning" id="globalTaskAlert">
+                    <h5><i class="fas fa-cog fa-spin"></i> 任务执行中...</h5>
+                    <p>任务 ID: ${taskId}</p>
+                    <p class="small text-muted">后台扩容任务正在进行中，请等待日志更新...</p>
+                    <pre id="taskOutput" class="small text-muted">(等待日志返回)</pre>
+                </div>
+            `);
+            // 启动轮询
+            pollTaskStatus(taskId);
+
+            // 隐藏开始按钮
+            $('#btnAddNodeSubmit').hide();
+        }
+    }
+
+
+    function autoGetToken() {
+        const clusterId = getClusterId();
+        if (!clusterId) return;
+
+        const btn = $('#btnGetToken');
+        const originalText = btn.html();
+
+        btn.prop('disabled', true).html('<i class="fas fa-spinner fa-spin"></i><br>获取中');
+        $('#joinCommand').attr('placeholder', '正在连接 Master 节点生成令牌...');
+
+        $.ajax({
+            url: '{% url "k8s_node_get_token" %}',
+            type: 'GET',
+            data: { 'cluster_id': clusterId },
+            success: function(res) {
+                if (res.status) {
+                    $('#joinCommand').val(res.command);
+                    $('#joinCommand').addClass('is-valid');
+                    setTimeout(() => $('#joinCommand').removeClass('is-valid'), 2000);
+                } else {
+                    alert("自动获取失败: " + res.msg + "\n\n请手动登录 Master 执行 'kubeadm token create --print-join-command'");
+                }
+            },
+            error: function() {
+                alert("请求后端失败，请检查网络或日志。");
+            },
+            complete: function() {
+                btn.prop('disabled', false).html(originalText);
+            }
+        });
+    }
+
+    function loadCandidates(clusterId) {
+        const tbody = $('#candidateTable tbody');
+        tbody.html('<tr><td colspan="4" class="text-center text-muted"><i class="fas fa-spinner fa-spin"></i> 读取 CMDB 数据...</td></tr>');
+
+        $.get("{% url 'k8s_node_candidates' %}?cluster_id=" + clusterId, function(res) {
+            tbody.empty();
+            if (res.status && res.candidates.length > 0) {
+                res.candidates.forEach(function(s) {
+                    const row = `
+                        <tr>
+                            <td class="text-center">
+                                <input type="checkbox" class="candidate-chk" value="${s.id}">
+                            </td>
+                            <td>${s.hostname}</td>
+                            <td>${s.ip}</td>
+                            <td><small>${s.cpu}C / ${s.mem}G / ${s.os}</small></td>
+                        </tr>
+                    `;
+                    tbody.append(row);
+                });
+            } else {
+                tbody.html('<tr><td colspan="4" class="text-center text-muted">暂无可用闲置服务器 (或全部已加入)</td></tr>');
+            }
+        });
+    }
+
+    $('#selectAllCandidates').change(function() {
+        $('.candidate-chk').prop('checked', $(this).prop('checked'));
+    });
+
+    /**
+     * 【任务提交】: 触发异步扩容任务
+     */
+    function submitAddNode() {
+        const clusterId = getClusterId();
+        const joinCmd = $('#joinCommand').val().trim();
+        const autoInstall = $('#autoInstallEnv').is(':checked');
+        const serverIds = [];
+        $('.candidate-chk:checked').each(function() {
+            serverIds.push($(this).val());
+        });
+
+        if (!joinCmd) { alert("请输入 Join Command"); return; }
+        if (serverIds.length === 0) { alert("请至少选择一台服务器"); return; }
+
+        let confirmMsg = `确定要将这 ${serverIds.length} 台机器加入集群吗？`;
+        if (autoInstall) {
+            confirmMsg += "\n\n【注意】已开启全自动安装，将对目标机器执行：\n1. 关闭防火墙/Swap\n2. 安装 Containerd/Kubelet\n3. 修改内核参数\n4. 清理旧K8s残留";
+        }
+
+        if (!confirm(confirmMsg)) return;
+
+        // UI 锁定
+        $('#btnAddNodeSubmit').prop('disabled', true).html('<i class="fas fa-spinner fa-spin"></i> 提交中...');
+        $('#addNodeResult').show().html('<div class="alert alert-info">正在提交后台任务...</div>');
+
+        $.ajax({
+            url: '{% url "k8s_node_add" %}',
+            type: 'POST',
+            contentType: 'application/json',
+            headers: {'X-CSRFToken': csrftoken},
+            data: JSON.stringify({
+                cluster_id: clusterId,
+                server_ids: serverIds,
+                join_command: joinCmd,
+                auto_install: autoInstall
+            }),
+            success: function(res) {
+                if (res.status && res.task_id) {
+                    // === 关键修改 1: 存储 Task ID 到本地 ===
+                    localStorage.setItem(GLOBAL_TASK_KEY, res.task_id);
+                    // ===================================
+
+                    // 隐藏表单
+                    $('#addNodeForm').hide();
+
+                    // 显示任务执行中 UI
+                    $('#addNodeResult').html(`
+                        <div class="alert alert-warning">
+                            <h5><i class="fas fa-cog fa-spin"></i> 任务执行中... (已转入后台)</h5>
+                            <p>任务 ID: ${res.task_id}</p>
+                            <p class="small text-muted">正在后台安装依赖并加入集群，过程可能持续数分钟。</p>
+                            <pre id="taskOutput" class="small text-muted">(等待日志返回)</pre>
+                        </div>
+                    `);
+
+                    // === 关键修改 2: 自动关闭 Modal，任务在后台继续 ===
+                    $('#addNodeModal').modal('hide');
+                    // ===================================
+
+                    // 启动轮询 (将在页面刷新后继续执行)
+                    pollTaskStatus(res.task_id);
+                } else {
+                    $('#btnAddNodeSubmit').prop('disabled', false).html('<i class="fas fa-play"></i> 开始扩容');
+                    $('#addNodeResult').html(`<div class="alert alert-danger">❌ ${res.msg || '任务提交失败，但未返回 Task ID。'}</div>`);
+                }
+            },
+            error: function(xhr) {
+                $('#btnAddNodeSubmit').prop('disabled', false).html('<i class="fas fa-play"></i> 开始扩容');
+                $('#addNodeResult').html('<div class="alert alert-danger">网络请求超时或后端连接错误</div>');
+            }
+        });
+    }
+
+    /**
+     * 【任务轮询】: 定时调用 task_status 接口
+     */
+    function pollTaskStatus(taskId) {
+        if (statusTimer) clearInterval(statusTimer);
+
+        const statusUrl = "{% url 'k8s_node_task_status' %}";
+
+        statusTimer = setInterval(function() {
+            $.get(`${statusUrl}?task_id=${taskId}`, function(res) {
+
+                // 实时更新任务日志
+                if (res.result) {
+                    $('#taskOutput').html(res.result);
+                    const output = document.getElementById('taskOutput');
+                    if (output) output.scrollTop = output.scrollHeight;
+                }
+
+                if (res.ready) {
+                    // 任务结束
+                    clearInterval(statusTimer);
+
+                    // === 关键修改 3: 清除本地存储 ===
+                    localStorage.removeItem(GLOBAL_TASK_KEY);
+                    // ==============================
+
+                    $('#btnAddNodeSubmit').hide(); // 隐藏“开始扩容”按钮
+
+                    // 任务状态判断：基于 Log 字符串 (Log字符串判断最可靠)
+                    const is_failed = res.result.includes('❌') || res.state === 'FAILURE';
+
+                    let alert_class = is_failed ? 'alert-danger' : 'alert-success';
+                    let title = is_failed ? '❌ 执行失败' : '✅ 执行完成';
+
+                    // 1. 更新结果显示
+                    $('#addNodeResult').html(`
+                        <div class="alert ${alert_class}">
+                            <h5>${title}</h5>
+                            <pre id="taskOutput" style="background:rgba(255,255,255,0.5); padding:10px; border-radius:4px; max-height:300px; overflow:auto;">${res.result}</pre>
+                        </div>
+                    `);
+
+                    // 2. 更新模态框底部按钮
+                    const $closeBtn = $('#btnModalClose');
+                    $closeBtn.removeAttr('data-dismiss'); // 移除 data-dismiss 属性
+
+                    $closeBtn.text('关闭并刷新列表')
+                             .removeClass('btn-secondary btn-success btn-danger')
+                             .addClass(is_failed ? 'btn-danger' : 'btn-success')
+                             .off('click').on('click', function() {
+                                 $('#addNodeModal').modal('hide'); // 手动关闭 Modal
+                                 location.reload(); // 刷新页面查看新节点
+                             });
+                }
+            }).fail(function(xhr) {
+                console.error("轮询任务状态失败:", xhr);
+                clearInterval(statusTimer);
+                $('#btnAddNodeSubmit').prop('disabled', false).html('<i class="fas fa-play"></i> 开始扩容');
+                $('#addNodeResult').html('<div class="alert alert-danger">🚨 警告: 任务状态轮询失败，请检查后端 API (`k8s_node_task_status`) 或网络</div>');
+            });
+        }, 2000); // 每 2 秒轮询一次
+    }
+
+    // 【新增】: 页面加载时检查是否存在未完成的后台任务
+    $(document).ready(function() {
+        const taskId = localStorage.getItem(GLOBAL_TASK_KEY);
+
+        // 如果存在未完成的任务 ID，重新启动轮询
+        if (taskId) {
+            // 假设用户点击了“扩容节点”按钮，打开 Modal 并显示进度
+            $('#addNodeModal').modal('show');
+            checkAndLoadBackgroundTask();
+        }
+    });
+
+</script>
+{% endblock %}

@@ -1,0 +1,151 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<script src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.4.12/ace.js"></script>
+
+<div class="row">
+    <div class="col-md-7">
+        <div class="card card-primary">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <h3 class="card-title">{{ page_title }}</h3>
+                <button type="button" class="btn btn-warning btn-sm" onclick="aiOptimize()">
+                    <i class="fas fa-magic"></i> AI 智能优化
+                </button>
+            </div>
+            <form method="post" id="scriptForm">
+                {% csrf_token %}
+                <div class="card-body">
+                    <div class="row">
+                        <div class="col-8">
+                            <div class="form-group"><label>名称</label><input name="name" class="form-control" value="{{ script.name }}" required></div>
+                        </div>
+                        <div class="col-4">
+                            <div class="form-group"><label>类型</label>
+                                <select name="script_type" id="scriptType" class="form-control">
+                                    <option value="sh" {% if script.script_type == 'shell' %}selected{% endif %}>Shell</option>
+                                    <option value="py" {% if script.script_type == 'py' %}selected{% endif %}>Python</option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="form-group"><label>描述</label><input name="description" class="form-control" value="{{ script.description|default:'' }}"></div>
+                    <div class="form-group">
+                        <label>脚本内容</label>
+                        <div id="editor" style="height: 400px; border: 1px solid #ced4da;">{{ script.content }}</div>
+                        <input type="hidden" name="content" id="contentInput">
+                    </div>
+                </div>
+                <div class="card-footer">
+                    <a href="{% url 'script_list' %}" class="btn btn-default">返回</a>
+                    <button type="button" class="btn btn-primary float-right" onclick="submitForm()">保存脚本</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div class="col-md-5" id="aiPanel" style="display: none;">
+        <div class="card card-warning card-outline">
+            <div class="card-header">
+                <h3 class="card-title"><i class="fas fa-robot"></i> 优化建议</h3>
+                <div class="card-tools">
+                    <button class="btn btn-tool" onclick="$('#aiPanel').hide()"><i class="fas fa-times"></i></button>
+                </div>
+            </div>
+
+            <div class="card-body">
+                <div class="form-group">
+                    <label class="small text-muted">选择优化模型：</label>
+                    <select id="optimizeModelSelect" class="form-control form-control-sm">
+                        {% for m in ai_models %}
+                        <option value="{{ m.id }}">{{ m.name }} ({{ m.model_name }})</option>
+                        {% empty %}
+                        <option value="">未配置模型 (使用默认)</option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <hr>
+                <div id="aiLoading" class="text-center py-5">
+                    <div class="spinner-border text-warning" role="status"></div>
+                    <p class="mt-2 text-muted">AI 正在分析代码逻辑与安全性...</p>
+                </div>
+
+                <div id="aiResult" style="display: none;">
+                    <h5>优化后代码：</h5>
+                    <div id="diffEditor" style="height: 250px; border: 1px solid #ddd; margin-bottom: 15px;"></div>
+
+                    <button class="btn btn-success btn-sm btn-block mb-3" onclick="applyCode()">
+                        <i class="fas fa-check"></i> 采纳此代码
+                    </button>
+
+                    <h5>分析报告：</h5>
+                    <div id="aiExplanation" class="text-muted small" style="white-space: pre-wrap; background: #f8f9fa; padding: 10px;"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    var editor = ace.edit("editor");
+    editor.setTheme("ace/theme/chrome");
+    editor.session.setMode("ace/mode/shell");
+    editor.setFontSize(14);
+
+    var diffEditor = ace.edit("diffEditor");
+    diffEditor.setTheme("ace/theme/monokai");
+    diffEditor.session.setMode("ace/mode/shell");
+    diffEditor.setReadOnly(true);
+
+    $('#scriptType').change(function(){
+        var mode = $(this).val() === 'py' ? 'python' : 'sh';
+        editor.session.setMode("ace/mode/" + mode);
+        diffEditor.session.setMode("ace/mode/" + mode);
+    });
+
+    function submitForm() {
+        $('#contentInput').val(editor.getValue());
+        $('#scriptForm').submit();
+    }
+
+    function aiOptimize() {
+        $('#aiPanel').show();
+        $('#aiLoading').show();
+        $('#aiResult').hide();
+
+        var code = editor.getValue();
+        var type = $('#scriptType').val();
+        var modelId = $('#optimizeModelSelect').val(); // 获取选中的模型ID
+
+        $.ajax({
+            url: '{% url "script_optimize" %}',
+            type: 'POST',
+            data: {
+                content: code,
+                script_type: type,
+                model_id: modelId  // 传给后端
+            },
+            headers: {'X-CSRFToken': '{{ csrf_token }}'},
+            success: function(res) {
+                $('#aiLoading').hide();
+                if (res.status) {
+                    $('#aiResult').show();
+                    diffEditor.setValue(res.data.optimized_code);
+                    diffEditor.clearSelection();
+                    $('#aiExplanation').text(res.data.explanation);
+                } else {
+                    alert('AI 优化失败: ' + res.msg);
+                }
+            },
+            error: function() {
+                $('#aiLoading').hide();
+                alert('网络请求失败');
+            }
+        });
+    }
+
+    function applyCode() {
+        editor.setValue(diffEditor.getValue());
+        editor.clearSelection();
+    }
+</script>
+{% endblock %}
