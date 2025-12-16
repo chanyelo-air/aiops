@@ -94,10 +94,15 @@ daphne -b 0.0.0.0 -p 8000 ops_platform.asgi:application
 
 python manage.py run_agent
 ```
+启动celery 
+```
+celery -A ops_platform worker -l debug -P eventlet
+```
 k8s node节点采集
 ```
 修改yaml django 地址和CLUSTER_TOKEN （CLUSTER_TOKEN在k8s配置管理中获取）
 kubectl apply -f agent.yaml
+python manage.py collect_k8s
 ```
 ⚙️ 初始化配置指南 (首次运行必读)
 系统首次启动后是空的，请按以下顺序配置：
