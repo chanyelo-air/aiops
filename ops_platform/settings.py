@@ -1,4 +1,5 @@
 import os
+from celery.schedules import crontab
 from pathlib import Path
 import django.utils.encoding
 
@@ -74,7 +75,6 @@ INSTALLED_APPS = [
     # 第三方库
     'channels',  # WebSocket
     'fernet_fields',  # 字段加密
-
     # 自定义应用
     'system',  # 用户、角色、仪表盘、系统设置
     'cmdb',  # 服务器、WebSSH、审计、Agent、云同步
@@ -209,6 +209,13 @@ FERNET_KEYS = [
     'T-zxxxx_PLEASE_CHANGE_THIS_IN_PRODUCTION_xxxx='
 ]
 
+CELERY_BEAT_SCHEDULE = {
+    'check-ssl-certs-every-day': {
+        'task': 'cmdb.tasks.check_ssl_certificates_task',
+        # 每天早上 9 点执行
+        'schedule': crontab(hour=9, minute=0),
+    },
+}
 # === 9. 默认主键类型 ===
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 

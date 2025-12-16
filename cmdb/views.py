@@ -1,4 +1,4 @@
-import os,stat,time
+import os, stat, time
 import json
 import paramiko
 from concurrent.futures import ThreadPoolExecutor
@@ -13,9 +13,13 @@ from django.views.decorators.csrf import csrf_exempt
 from .models import HighRiskAudit
 from script_manager.models import Script
 import openpyxl
+from .models import SSLCertificate
+from .tasks import check_ssl_certificates_task
+from system.models import SystemConfig
 try:
     from aliyunsdkcore.client import AcsClient
     from aliyunsdkecs.request.v20140526 import DescribeInstancesRequest
+
     ALIYUN_READY = True
 except ImportError:
     ALIYUN_READY = False
@@ -26,6 +30,7 @@ try:
     from tencentcloud.common.profile.client_profile import ClientProfile
     from tencentcloud.common.profile.http_profile import HttpProfile
     from tencentcloud.cvm.v20170312 import cvm_client, models as cvm_models
+
     TENCENT_READY = True
 except ImportError:
     TENCENT_READY = False
@@ -38,12 +43,68 @@ from .agent_code import AGENT_SCRIPT_CONTENT
 from ai_ops.models import AIModel
 from ai_ops.utils import ask_ai
 from kubernetes import client, config, stream
+
 try:
     from k8s_manager.models import Cluster as K8sCluster
-    from k8s_manager.utils import get_k8s_client # 假设您封装了获取 client 的方法
+    from k8s_manager.utils import get_k8s_client  # 假设您封装了获取 client 的方法
 except ImportError:
     # 兼容性处理，防止报错
     K8sCluster = None
+
+
+# ========================================================
+# 0. 核心工具函数：安全 SSH 连接
+# ========================================================
+def get_secure_ssh_client(server, timeout=10):
+    """
+    获取安全的 SSH 客户端连接
+    功能：
+    1. 优先加载系统 known_hosts
+    2. 加载/创建项目专属 ssh_known_hosts
+    3. 首次连接自动保存 HostKey，后续连接校验 (防止 MITM)
+    """
+    client = paramiko.SSHClient()
+
+    # 1. 加载系统级 Host Keys (如 ~/.ssh/known_hosts)
+    client.load_system_host_keys()
+
+    # 2. 加载项目级 Host Keys
+    # 获取项目根目录 (假设当前在 cmdb/views.py -> parent -> parent = base_dir)
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    known_hosts_path = os.path.join(base_dir, 'ssh_known_hosts')
+
+    try:
+        client.load_host_keys(known_hosts_path)
+    except IOError:
+        # 如果文件不存在，先创建一个空的
+        with open(known_hosts_path, 'w') as f:
+            pass
+
+    # 3. 设置策略：首次自动添加并保存，后续变更会报错 (Reject)
+    # 注意：AutoAddPolicy 默认只添加不保存，需要手动 save_host_keys
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
+    # 4. 建立连接
+    try:
+        client.connect(
+            server.ip_address,
+            port=server.port,
+            username=server.username,
+            password=server.password,
+            timeout=timeout
+        )
+
+        # 5. 连接成功后，持久化保存 Host Key 到文件
+        # 这样下一次连接时，load_host_keys 就会读取到，从而实现校验
+        client.save_host_keys(known_hosts_path)
+
+        return client
+    except Exception as e:
+        # 连接失败时确保清理资源
+        client.close()
+        raise e
+
+
 # ========================================================
 # 1. 服务器管理 (列表 & CRUD)
 # ========================================================
@@ -132,6 +193,7 @@ def server_edit(request, pk):
         form = ServerForm(instance=server)
 
     return render(request, 'cmdb/server_form.html', {'form': form, 'page_title': '编辑主机'})
+
 
 @login_required
 def server_delete(request, pk):
@@ -282,6 +344,8 @@ def _sync_tencent_cvm(request, acc):
 
     except Exception as e:
         raise Exception(f"腾讯云 API 调用失败: {str(e)}")
+
+
 # ========================================================
 # 3. WebSSH & 文件 & 审计
 # ========================================================
@@ -303,6 +367,7 @@ def webssh(request, server_id):
         'scripts': Script.objects.all()
     })
 
+
 @login_required
 @csrf_exempt
 def server_file_upload(request, server_id):
@@ -311,17 +376,20 @@ def server_file_upload(request, server_id):
     f = request.FILES.get('file_data')
     path = request.POST.get('remote_path', '/tmp')
     if not f: return JsonResponse({'status': False, 'msg': '无文件'})
+
+    client = None
     try:
-        t = paramiko.Transport((server.ip_address, server.port))
-        t.connect(username=server.username, password=server.password)
-        sftp = paramiko.SFTPClient.from_transport(t)
+        # 使用安全连接
+        client = get_secure_ssh_client(server)
+        sftp = client.open_sftp()
         full = os.path.join(path, f.name).replace('\\', '/')
         sftp.putfo(f, full)
-        sftp.close();
-        t.close()
+        sftp.close()
         return JsonResponse({'status': True, 'msg': '上传成功'})
     except Exception as e:
         return JsonResponse({'status': False, 'msg': str(e)})
+    finally:
+        if client: client.close()
 
 
 @login_required
@@ -332,14 +400,13 @@ def server_file_download(request, server_id):
 
     server = get_object_or_404(Server, id=server_id)
 
-    transport = None
+    client = None
     sftp = None
 
     try:
-        # 1. 提前建立连接
-        transport = paramiko.Transport((server.ip_address, server.port))
-        transport.connect(username=server.username, password=server.password)
-        sftp = paramiko.SFTPClient.from_transport(transport)
+        # 1. 提前建立连接 (使用安全连接)
+        client = get_secure_ssh_client(server)
+        sftp = client.open_sftp()
 
         # 2. 获取文件大小 (关键步骤：用于前端显示进度条)
         try:
@@ -362,7 +429,7 @@ def server_file_download(request, server_id):
             finally:
                 # 4. 确保下载完成或中断时关闭连接
                 if sftp: sftp.close()
-                if transport: transport.close()
+                if client: client.close()
 
         # 5. 构建响应
         filename = os.path.basename(path)
@@ -378,8 +445,9 @@ def server_file_download(request, server_id):
         # 如果在建立连接或获取大小时就出错了，需要在这里手动关闭
         # 因为生成器还没开始运行，不会触发上面的 finally
         if sftp: sftp.close()
-        if transport: transport.close()
+        if client: client.close()
         return HttpResponse(f"Error initiating download: {str(e)}", status=500)
+
 
 @login_required
 def terminal_log_list(request):
@@ -425,9 +493,8 @@ def agent_install(request):
             if not server.username or not server.password:
                 return f"[{server.hostname}] ❌ 无 SSH 账号密码"
 
-            client = paramiko.SSHClient()
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            client.connect(server.ip_address, server.port, server.username, server.password, timeout=10)
+            # 使用安全连接
+            client = get_secure_ssh_client(server, timeout=10)
 
             # === 1. 检查 Pip 是否存在 ===
             log.append(f"[{server.hostname}] 检查环境...")
@@ -459,7 +526,7 @@ def agent_install(request):
             client.exec_command(f"nohup python3 {remote} > /dev/null 2>&1 &")
 
             # === 4. 验证 Agent 是否成功运行 ===
-            time.sleep(2) # 等待2秒，让程序有时间启动或报错退出
+            time.sleep(2)  # 等待2秒，让程序有时间启动或报错退出
             # 使用 pgrep 检查进程 (-f 匹配完整命令行)
             stdin, stdout, stderr = client.exec_command("pgrep -f ops_agent.py")
             if stdout.channel.recv_exit_status() != 0:
@@ -497,9 +564,8 @@ def agent_uninstall(request):
             if not server.username or not server.password:
                 return f"[{server.hostname}] ❌ 无 SSH 账号密码"
 
-            client = paramiko.SSHClient()
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            client.connect(server.ip_address, server.port, server.username, server.password, timeout=10)
+            # 使用安全连接
+            client = get_secure_ssh_client(server, timeout=10)
 
             # 1. 停止进程
             client.exec_command("pkill -f ops_agent.py")
@@ -523,6 +589,7 @@ def agent_uninstall(request):
 
     return JsonResponse({'status': True, 'log': "\n".join(results)})
 
+
 @csrf_exempt
 def api_receive_metric(request):
     """Agent 上报接口"""
@@ -538,7 +605,7 @@ def api_receive_metric(request):
             cpu_usage=d.get('cpu', 0), mem_usage=d.get('mem', 0),
             disk_usage=d.get('disk', 0), load_1min=d.get('load', 0),
             net_in=d.get('net_in', 0), net_out=d.get('net_out', 0),
-            disk_read_rate = d.get('disk_read', 0),disk_write_rate = d.get('disk_write', 0)
+            disk_read_rate=d.get('disk_read', 0), disk_write_rate=d.get('disk_write', 0)
         )
         return JsonResponse({'status': True})
     except Server.DoesNotExist:
@@ -553,6 +620,11 @@ def api_receive_metric(request):
 # ==========================================
 # 1. 页面入口 (加载 Server 和 K8s 集群)
 # ==========================================
+SIDECAR_IMAGE_JDK8 = "openjdk:8-jdk-alpine"
+SIDECAR_IMAGE_JDK17 = "openjdk:17-jdk-alpine"
+SIDECAR_IMAGE_ARTHAS = "hengyunabc/arthas:latest"
+
+
 @login_required
 def java_ops_index(request):
     """Java 诊断首页"""
@@ -567,16 +639,6 @@ def java_ops_index(request):
         context['clusters'] = K8sCluster.objects.all()
 
     return render(request, 'cmdb/java_diagnose.html', context)
-SIDECAR_IMAGE_JDK8 = "openjdk:8-jdk-alpine"
-SIDECAR_IMAGE_JDK17 = "openjdk:17-jdk-alpine"
-SIDECAR_IMAGE_ARTHAS = "hengyunabc/arthas:latest"
-@login_required
-def java_ops_index(request):
-    return render(request, 'cmdb/java_diagnose.html', {
-        'servers': Server.objects.filter(status='Running'),
-        'ai_models': AIModel.objects.all(),
-        'page_title': 'Java 应用诊断'
-    })
 
 
 @login_required
@@ -594,11 +656,11 @@ def get_java_processes(request):
     server = get_object_or_404(Server, id=sid)
 
     procs = []
+    client = None
 
     try:
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(server.ip_address, server.port, server.username, server.password, timeout=10)
+        # 使用安全连接
+        client = get_secure_ssh_client(server, timeout=10)
 
         # === 1. 扫描宿主机 Java 进程 ===
         cmd_host = "ps -eo user,pid,pcpu,pmem,lstart,command | grep java | grep -v grep | head -n 10"
@@ -704,11 +766,13 @@ def get_java_processes(request):
             except Exception:
                 continue
 
-        client.close()
         return JsonResponse({'status': True, 'data': procs})
 
     except Exception as e:
         return JsonResponse({'status': False, 'msg': str(e)})
+    finally:
+        if client: client.close()
+
 
 # ===========================
 # java程序分析
@@ -744,10 +808,10 @@ def diagnose_java_process(request):
     if any(v in java_version for v in ['11', '17', '21']):
         target_sidecar_image = SIDECAR_IMAGE_JDK17
 
+    client = None
     try:
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(server.ip_address, server.port, server.username, server.password, timeout=20)
+        # 使用安全连接
+        client = get_secure_ssh_client(server, timeout=20)
 
         # === 辅助函数：构造命令 ===
         def build_cmd(tool_cmd, tool_type='jdk'):
@@ -846,8 +910,6 @@ def diagnose_java_process(request):
         _, out_stack, _ = client.exec_command(cmd_stack)
         stack = out_stack.read().decode().strip()
 
-        client.close()
-
         # === 构建 Prompt ===
         prompt = f"""
         请扮演一位 Java 性能调优专家，对目标 Java 进程 (PID/Container) 进行全方位诊断。
@@ -892,6 +954,10 @@ def diagnose_java_process(request):
 
     except Exception as e:
         return JsonResponse({'status': False, 'msg': f"诊断错误: {str(e)}"})
+    finally:
+        if client: client.close()
+
+
 # ===========================
 # 6. 云账号管理 (简单增删)
 # ===========================
@@ -910,6 +976,7 @@ def account_delete(request, pk):
     if request.user.is_superuser: CloudAccount.objects.filter(pk=pk).delete()
     return redirect('account_list')
 
+
 @login_required
 def high_risk_audit_list(request):
     """高危命令审计列表"""
@@ -924,6 +991,7 @@ def high_risk_audit_list(request):
         'page_title': '高危操作审计'
     })
 
+
 @login_required
 @csrf_exempt  # 如果使用了 AJAX POST，建议在前端传递 CSRF Token，或者这里豁免
 def server_file_ops(request, server_id):
@@ -932,14 +1000,13 @@ def server_file_ops(request, server_id):
     action = request.POST.get('action') or request.GET.get('action')
     path = request.POST.get('path') or request.GET.get('path', '/')
 
-    transport = None
+    client = None
     sftp = None
 
     try:
-        # 建立连接
-        transport = paramiko.Transport((server.ip_address, server.port))
-        transport.connect(username=server.username, password=server.password)
-        sftp = paramiko.SFTPClient.from_transport(transport)
+        # 使用安全连接
+        client = get_secure_ssh_client(server)
+        sftp = client.open_sftp()
 
         # === 1. 列出目录 (ls) ===
         if action == 'list':
@@ -1020,7 +1087,7 @@ def server_file_ops(request, server_id):
         return JsonResponse({'status': False, 'msg': f'SFTP Error: {str(e)}'})
     finally:
         if sftp: sftp.close()
-        if transport: transport.close()
+        if client: client.close()
 
 
 # ========================================================
@@ -1126,3 +1193,68 @@ def server_import(request):
 
     except Exception as e:
         return JsonResponse({'status': False, 'msg': f"文件解析失败: {str(e)}"})
+
+
+@login_required
+def ssl_cert_list(request):
+    """SSL 证书列表页"""
+    certs = SSLCertificate.objects.all().order_by('remaining_days')
+
+    # 获取 Webhook 配置用于回显到模态框
+    ding_conf = SystemConfig.objects.filter(key='dingtalk_webhook').first()
+    wechat_conf = SystemConfig.objects.filter(key='wechat_webhook').first()
+
+    context = {
+        'certs': certs,
+        'dingtalk_webhook': ding_conf.value if ding_conf else '',
+        'wechat_webhook': wechat_conf.value if wechat_conf else ''
+    }
+    return render(request, 'cmdb/ssl_cert_list.html', context)
+
+
+@login_required
+@csrf_exempt
+def ssl_cert_add(request):
+    """[AJAX] 添加域名"""
+    if request.method == 'POST':
+        domain = request.POST.get('domain')
+        port = request.POST.get('port', 443)
+        if not domain:
+            return JsonResponse({'status': False, 'msg': '请输入域名'})
+
+        obj, created = SSLCertificate.objects.get_or_create(domain=domain, defaults={'port': port})
+        if not created:
+            return JsonResponse({'status': False, 'msg': '域名已存在'})
+
+        # 添加后立即触发一次异步检测
+        check_ssl_certificates_task.delay()
+        return JsonResponse({'status': True, 'msg': '添加成功，正在后台检测...'})
+
+
+@login_required
+def ssl_cert_delete(request, pk):
+    """删除域名"""
+    SSLCertificate.objects.filter(id=pk).delete()
+    return redirect('ssl_cert_list')
+
+
+@login_required
+def ssl_cert_refresh(request):
+    """手动触发全量刷新"""
+    check_ssl_certificates_task.delay()
+    messages.success(request, "已触发后台刷新任务，请稍后刷新页面查看结果")
+    return redirect('ssl_cert_list')
+
+
+@login_required
+@csrf_exempt
+def ssl_config_save(request):
+    """[AJAX] 保存告警 Webhook 配置"""
+    if request.method == 'POST':
+        ding = request.POST.get('dingtalk_webhook', '').strip()
+        wechat = request.POST.get('wechat_webhook', '').strip()
+
+        SystemConfig.objects.update_or_create(key='dingtalk_webhook', defaults={'value': ding})
+        SystemConfig.objects.update_or_create(key='wechat_webhook', defaults={'value': wechat})
+
+        return JsonResponse({'status': True, 'msg': '配置已保存'})

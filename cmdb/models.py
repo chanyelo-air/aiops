@@ -4,6 +4,7 @@ from fernet_fields import EncryptedCharField
 from django.contrib.auth.models import Group
 from system.models import User
 from fernet_fields import EncryptedCharField  # 确保引入
+import ipaddress
 class ServerGroup(models.Model):
     """服务器分组 (树形结构)"""
     name = models.CharField("组名", max_length=50)
@@ -145,3 +146,30 @@ class HighRiskAudit(models.Model):
         ordering = ['-created_at']
         verbose_name = "高危审计"
 
+
+class SSLCertificate(models.Model):
+    """SSL 证书监控"""
+    domain = models.CharField("域名", max_length=100, unique=True)
+    port = models.IntegerField("端口", default=443)
+
+    # 证书信息 (自动更新)
+    issuer = models.CharField("颁发机构", max_length=200, blank=True)
+    start_date = models.DateTimeField("签发时间", null=True, blank=True)
+    expire_date = models.DateTimeField("过期时间", null=True, blank=True)
+    remaining_days = models.IntegerField("剩余天数", default=0)
+
+    # 状态
+    is_valid = models.BooleanField("是否有效", default=True)
+    error_msg = models.TextField("错误信息", blank=True)
+
+    # 告警配置
+    auto_alert = models.BooleanField("自动告警", default=True)
+
+    updated_at = models.DateTimeField("最后检测时间", auto_now=True)
+
+    def __str__(self):
+        return self.domain
+
+    class Meta:
+        verbose_name = "SSL证书"
+        verbose_name_plural = "SSL证书"

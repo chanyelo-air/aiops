@@ -1,48 +1,74 @@
 import yaml
-from kubernetes import client, config, stream
+import logging
+from kubernetes import client, config
 from .models import K8sCluster
+from functools import lru_cache
+import hashlib
+
+logger = logging.getLogger(__name__)
+@lru_cache(maxsize=32)
+def _get_cached_api_client(kubeconfig_hash, kubeconfig_str):
+    """
+    内部缓存函数：根据 kubeconfig 内容返回复用的 ApiClient。
+    注意：这里多传一个 hash 是为了让 lru_cache 快速比对，
+    虽然 Python 字符串本身可 hash，但显式控制更稳健。
+    """
+    try:
+        # 加载配置
+        config_dict = yaml.safe_load(kubeconfig_str)
+        loader = config.kube_config.KubeConfigLoader(config_dict)
+
+        # 创建配置对象
+        c = client.Configuration()
+        loader.load_and_set(c)
+
+        # 关键优化：设置连接池并发数（默认是 1，并发高时不够用）
+        c.pool_maxsize = 10
+
+        # 初始化 ApiClient (这是最耗时的步骤)
+        api_client = client.ApiClient(c)
+        return api_client
+    except Exception as e:
+        logger.error(f"初始化 K8s Client 失败: {e}")
+        return None
 
 
 def get_k8s_client(cluster_id=None):
     """
-    获取 K8s 客户端 (通用入口)
-    返回: (core_v1, apps_v1, net_v1, error_msg, cluster_obj)
+    获取 K8s 客户端 (CoreV1Api, AppsV1Api, NetworkingV1Api, error_msg, cluster_obj)
     """
     cluster = None
     try:
-        # 1. 确定使用哪个集群
         if cluster_id:
-            try:
-                cluster = K8sCluster.objects.get(id=cluster_id)
-            except K8sCluster.DoesNotExist:
-                return None, None, None, "指定的集群不存在", None
+            cluster = K8sCluster.objects.filter(id=cluster_id).first()
         else:
             # 默认取第一个
             cluster = K8sCluster.objects.first()
 
         if not cluster:
-            return None, None, None, "未配置任何 K8s 集群，请先在【K8s集群管理】中添加。", None
+            return None, None, None, "未找到指定的 K8s 集群配置", None
 
-        # 2. 从数据库加载 KubeConfig 字符串
-        config_dict = yaml.safe_load(cluster.kubeconfig)
+        # 计算 hash 用于缓存 Key (如果 kubeconfig 不变，hash 就不变)
+        # 使用 MD5 摘要作为 key 避免长字符串对比开销
+        config_hash = hashlib.md5(cluster.kubeconfig.encode('utf-8')).hexdigest()
 
-        # 3. 初始化配置
-        client_config = client.Configuration()
-        loader = config.kube_config.KubeConfigLoader(config_dict)
-        loader.load_and_set(client_config)
+        # 获取缓存的 ApiClient
+        api_client = _get_cached_api_client(config_hash, cluster.kubeconfig)
 
-        # 4. 实例化 API Client
-        api_client = client.ApiClient(client_config)
+        if not api_client:
+            return None, None, None, "K8s配置解析失败，请检查 KubeConfig 格式", cluster
 
-        # 5. 返回各类 API 句柄
-        core_v1 = client.CoreV1Api(api_client)  # Pod, Service, Namespace, Node, Event
-        apps_v1 = client.AppsV1Api(api_client)  # Deployment, StatefulSet, DaemonSet
-        net_v1 = client.NetworkingV1Api(api_client)  # Ingress
+        # 基于同一个 api_client 实例化不同的 API 组
+        # 这些对象初始化非常快，不需要缓存
+        core_v1 = client.CoreV1Api(api_client)
+        apps_v1 = client.AppsV1Api(api_client)
+        net_v1 = client.NetworkingV1Api(api_client)
 
-        return core_v1, apps_v1, net_v1, "", cluster
+        return core_v1, apps_v1, net_v1, None, cluster
 
     except Exception as e:
-        return None, None, None, f"集群连接失败: {str(e)}", cluster
+        logger.error(f"获取 K8s Client 异常: {e}")
+        return None, None, None, f"系统异常: {str(e)}", cluster
 
 
 def get_pod_events(core_v1, pod_name, namespace):

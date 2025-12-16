@@ -45,6 +45,12 @@ urlpatterns = [
     #审计
     path('cmdb/logs/', cmdb.terminal_log_list, name='terminal_log_list'),
     path('cmdb/logs/<int:log_id>/', cmdb.terminal_log_detail, name='terminal_log_detail'),
+    #证书
+    path('ssl/', cmdb.ssl_cert_list, name='ssl_cert_list'),
+    path('ssl/add/', cmdb.ssl_cert_add, name='ssl_cert_add'),
+    path('ssl/delete/<int:pk>/', cmdb.ssl_cert_delete, name='ssl_cert_delete'),
+    path('ssl/refresh/', cmdb.ssl_cert_refresh, name='ssl_cert_refresh'),
+    path('ssl/config/', cmdb.ssl_config_save, name='ssl_config_save'),
 
     path('agent/install/', cmdb.agent_install, name='agent_install'),
     # === 新增：高危审计列表 ===

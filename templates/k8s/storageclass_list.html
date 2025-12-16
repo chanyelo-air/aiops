@@ -1,10 +1,67 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>$Title$</title>
-</head>
-<body>
-$END$
-</body>
-</html>
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="row mb-3">
+    <div class="col-12">
+        <div class="card shadow-none border-0 bg-transparent">
+            <div class="card-body p-0 d-flex justify-content-between align-items-center">
+                <h4 class="m-0 text-dark">
+                    <i class="fas fa-layer-group text-primary mr-2"></i>存储类 (StorageClasses)
+                </h4>
+                <div class="form-inline">
+                    <select class="form-control mr-2 shadow-sm" onchange="location.href='?cluster_id='+this.value">
+                        {% for c in clusters %}
+                        <option value="{{ c.id }}" {% if current_cluster.id == c.id %}selected{% endif %}>{{ c.name }}</option>
+                        {% endfor %}
+                    </select>
+                    <a href="{% url 'k8s_resource_create' %}?cluster_id={{ current_cluster.id }}" class="btn btn-success shadow-sm">
+                        <i class="fas fa-plus"></i> YAML 创建
+                    </a>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+{% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
+
+<div class="card card-primary card-outline">
+    <div class="card-body p-0 table-responsive">
+        <table class="table table-hover text-nowrap table-striped">
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Provisioner</th>
+                    <th>Reclaim Policy</th>
+                    <th>Binding Mode</th>
+                    <th>Age</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for item in scs %}
+                <tr>
+                    <td class="font-weight-bold text-primary">{{ item.name }}</td>
+                    <td>{{ item.provisioner }}</td>
+                    <td><span class="badge badge-light border">{{ item.reclaim_policy }}</span></td>
+                    <td>{{ item.binding_mode }}</td>
+                    <td>{{ item.age|date:"Y-m-d H:i" }}</td>
+                    <td>
+                        <button class="btn btn-xs btn-info" onclick="editYaml('sc', '{{ item.name }}', '')">YAML</button>
+                        <button class="btn btn-xs btn-danger" onclick="deleteResource('sc', '{{ item.name }}', '')">删除</button>
+                    </td>
+                </tr>
+                {% empty %}
+                <tr><td colspan="6" class="text-center text-muted py-4">暂无 StorageClass 数据</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+
+{% include 'k8s/inc_storage_common.html' %}
+{% endblock %}
+
+{% block extra_js %}
+{% include 'k8s/inc_storage_js.html' %}
+{% endblock %}

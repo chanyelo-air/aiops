@@ -47,3 +47,24 @@ class NodeSnapshot(models.Model):
 
     class Meta:
         unique_together = ('cluster_token', 'node_name')
+
+
+class ConfigMapHistory(models.Model):
+    """ConfigMap 历史版本控制"""
+    cluster_id = models.IntegerField("集群ID")
+    namespace = models.CharField("命名空间", max_length=100)
+    name = models.CharField("名称", max_length=200)
+
+    # 存储 YAML/JSON 格式的内容
+    data = models.TextField("配置内容")
+
+    # 变更记录
+    version = models.IntegerField("版本号")
+    user = models.CharField("操作人", max_length=100, default="system")
+    created_at = models.DateTimeField("修改时间", auto_now_add=True)
+    description = models.CharField("变更备注", max_length=255, blank=True)
+
+    class Meta:
+        ordering = ['-version']
+        verbose_name = "配置历史"
+

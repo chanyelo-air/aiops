@@ -30,7 +30,16 @@
 <div class="card">
     <div class="card-body p-0 table-responsive">
         <table class="table table-hover text-nowrap">
-            <thead><tr><th>Namespace</th><th>Name</th><th>Desired</th><th>Current</th><th>Ready</th><th>Age</th></tr></thead>
+            <thead>
+                <tr>
+                    <th>Namespace</th>
+                    <th>Name</th>
+                    <th>Desired</th>
+                    <th>Current</th>
+                    <th>Ready</th>
+                    <th>Age</th>
+                    <th>操作</th> </tr>
+            </thead>
             <tbody>
                 {% for d in daemonsets %}
                 <tr>
@@ -40,8 +49,16 @@
                     <td>{{ d.current|default:d.ready }}</td>
                     <td class="text-success">{{ d.ready }}</td>
                     <td>{{ d.age|date:"Y-m-d H:i" }}</td>
+                    <td>
+                        <a href="{% url 'k8s_workload_detail' %}?kind=DaemonSet&name={{ d.name }}&namespace={{ d.namespace }}&cluster_id={{ current_cluster.id }}"
+                           class="btn btn-xs btn-info">
+                            <i class="fas fa-eye"></i> 详情
+                        </a>
+                    </td>
                 </tr>
-                {% empty %}<tr><td colspan="6" class="text-center text-muted">暂无数据</td></tr>{% endfor %}
+                {% empty %}
+                <tr><td colspan="7" class="text-center text-muted">暂无数据</td></tr>
+                {% endfor %}
             </tbody>
         </table>
     </div>

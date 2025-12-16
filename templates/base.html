@@ -93,7 +93,11 @@
                     <i class="fab fa-java nav-icon"></i><p>Java 应用诊断</p>
                 </a>
               </li>
-
+              <li class="nav-item">
+                <a href="{% url 'ssl_cert_list' %}" class="nav-link {% if 'ssl' in request.path %}active{% endif %}">
+                  <i class="fas fa-lock nav-icon"></i><p>SSL 证书监控</p>
+                </a>
+              </li>
               {% if request.user.is_superuser %}
               <li class="nav-item">
                 <a href="{% url 'account_list' %}" class="nav-link {% if 'accounts' in request.path %}active{% endif %}">
@@ -123,18 +127,74 @@
                 <li class="nav-item"><a href="{% url 'k8s_statefulset_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>StatefulSet 有状态</p></a></li>
                 <li class="nav-item"><a href="{% url 'k8s_service_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>Service 服务</p></a></li>
                 <li class="nav-item"><a href="{% url 'k8s_ingress_list' %}" class="nav-link"><i class="far fa-circle nav-icon"></i><p>Ingress 路由</p></a></li>
+                <li class="nav-item"><a href="{% url 'k8s_configmap_list' %}" class="nav-link {% if 'configmap' in request.path %}active{% endif %}"><i class="fas fa-file-code nav-icon text-info"></i><p>配置管理 (CM)</p></a></li>
+                <li class="nav-item {% if '/storage/' in request.path %}menu-open{% endif %}">
+
+                    <a href="#" class="nav-link {% if '/storage/' in request.path %}active{% endif %}">
+                        <i class="nav-icon fas fa-hdd"></i>
+                        <p>
+                            存储管理
+                            <i class="right fas fa-angle-left"></i>
+                        </p>
+                    </a>
+
+                    <ul class="nav nav-treeview">
+
+                        <li class="nav-item">
+                            <a href="{% url 'k8s_pvc_list' %}" class="nav-link {% if '/pvc/' in request.path %}active{% endif %}">
+                                <i class="far fa-circle nav-icon"></i>
+                                <p>PVC 存储声明</p>
+                            </a>
+                        </li>
+
+                        <li class="nav-item">
+                            <a href="{% url 'k8s_pv_list' %}" class="nav-link {% if '/pv/' in request.path %}active{% endif %}">
+                                <i class="far fa-circle nav-icon"></i>
+                                <p>PV 持久卷</p>
+                            </a>
+                        </li>
+
+                        <li class="nav-item">
+                            <a href="{% url 'k8s_storage_class_list' %}" class="nav-link {% if '/sc/' in request.path %}active{% endif %}">
+                                <i class="far fa-circle nav-icon"></i>
+                                <p>StorageClass</p>
+                            </a>
+                        </li>
+
+                    </ul>
+                </li>
+                <li class="nav-item"><a href="{% url 'k8s_secret_list' %}" class="nav-link {% if 'secret' in request.path %}active{% endif %}"><i class="fas fa-key nav-icon"></i><p>Secrets (密钥)</p></a></li>
+                <li class="nav-item"><a href="{% url 'k8s_helm_store' %}" class="nav-link {% if 'helm' in request.path %}active{% endif %}"><i class="fas fa-shopping-bag nav-icon text-warning"></i><p>Helm 应用商店</p></a></li>
                 <li class="nav-item"><a href="{% url 'k8s_resource_create' %}" class="nav-link"><i class="fas fa-plus nav-icon"></i><p>创建资源 (YAML)</p></a></li>
                 {% if request.user.is_superuser or perms.k8s_manager.add_k8scluster %}
                 <li class="nav-item"><a href="{% url 'k8s_cluster_list' %}" class="nav-link"><i class="fas fa-cog nav-icon"></i><p>集群配置</p></a></li>
                 {% endif %}
             </ul>
           </li>
-
-          <li class="nav-item">
-            <a href="{% url 'script_list' %}" class="nav-link {% if '/script/' in request.path %}active{% endif %}">
-                <i class="nav-icon fas fa-terminal"></i>
-                <p>脚本管理</p>
+          <li class="nav-item {% if '/script/' in request.path or '/task/' in request.path %}menu-open{% endif %}">
+            <a href="#" class="nav-link {% if '/script/' in request.path or '/task/' in request.path %}active{% endif %}">
+              <i class="nav-icon fas fa-terminal"></i>
+              <p>
+                脚本中心
+                <i class="right fas fa-angle-left"></i>
+              </p>
             </a>
+            <ul class="nav nav-treeview">
+              <li class="nav-item">
+                <a href="{% url 'script_list' %}" class="nav-link {% if 'list' in request.path %}active{% endif %}">
+                  <i class="far fa-circle nav-icon"></i>
+                  <p>脚本库</p>
+                </a>
+              </li>
+              {% if request.user.is_superuser %}
+              <li class="nav-item">
+                <a href="{% url 'task_list' %}" class="nav-link {% if 'history' in request.path %}active{% endif %}">
+                  <i class="far fa-circle nav-icon"></i>
+                  <p>执行历史 (审计)</p>
+                </a>
+              </li>
+              {% endif %}
+            </ul>
           </li>
 
           {% if request.user.is_superuser %}
@@ -217,7 +277,7 @@
     </section>
   </div>
 
-  <footer class="main-footer">
+<footer class="main-footer">
     <div class="float-right d-none d-sm-block"><b>Version</b> 2.0.0</div>
     <strong>Copyright &copy; 2025 <a href="#">AiOps Team</a>.</strong> All rights reserved.
   </footer>
@@ -226,6 +286,8 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.6.0/jquery.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.1/dist/js/bootstrap.bundle.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/admin-lte@3.2/dist/js/adminlte.min.js"></script>
+
+{% block extra_js %}{% endblock %}
 
 </body>
 </html>

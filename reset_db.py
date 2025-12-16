@@ -3,7 +3,7 @@ import shutil
 import glob
 
 # 定义项目涉及的 App
-APPS = ['system', 'cmdb', 'ai_ops', 'script_manager']
+APPS = ['system', 'cmdb', 'ai_ops', 'script_manager','k8s_manager']
 
 
 def clean_project():
@@ -44,8 +44,8 @@ def clean_project():
     print("\n✨ 清理完成！正在重新初始化...\n")
 
    ## 3. 重新执行 Django 命令
-    #os.system("python manage.py makemigrations system cmdb ai_ops script_manager")
-    #os.system("python manage.py migrate")
+    os.system("python manage.py makemigrations system cmdb ai_ops script_manager k8s_manager")
+    os.system("python manage.py migrate")
     print("\n🎉 数据库重置成功！")
     print("👉 请务必执行: python manage.py createsuperuser 创建管理员账号")
 

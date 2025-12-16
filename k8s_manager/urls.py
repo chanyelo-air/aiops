@@ -41,4 +41,34 @@ urlpatterns = [
     # 创建与分析
     path('create/', views.resource_create, name='k8s_resource_create'),
     path('analyze/', views.k8s_yaml_analyze, name='k8s_yaml_analyze'),
+    # === Secret 管理 ===
+    path('secrets/', views.secret_list, name='k8s_secret_list'),
+    path('secrets/create/', views.secret_create, name='k8s_secret_create'),
+    path('secrets/delete/', views.secret_delete, name='k8s_secret_delete'),
+    path('secrets/detail/', views.secret_detail, name='k8s_secret_detail'),
+    path('secrets/update/', views.secret_update, name='k8s_secret_update'),
+    # === 工作负载详情与操作 ===
+    path('workload/detail/', views.workload_detail, name='k8s_workload_detail'),
+    path('workload/update_yaml/', views.workload_update_yaml, name='k8s_workload_update_yaml'),
+    path('workload/restart/', views.workload_restart, name='k8s_workload_restart'),
+    path('workload/describe/', views.workload_describe, name='k8s_workload_describe'),
+
+    # === Helm 应用商店 ===
+    path('helm/', views.helm_store_index, name='k8s_helm_store'),
+    path('helm/repo/', views.helm_repo_api, name='k8s_helm_repo'),
+    path('helm/chart/', views.helm_chart_api, name='k8s_helm_chart'),
+    path('helm/release/', views.helm_release_api, name='k8s_helm_release'),
+
+    # === 存储管理 ===
+    path('storage/pvc/', views.pvc_list, name='k8s_pvc_list'),
+    path('storage/pv/', views.pv_list, name='k8s_pv_list'),
+    path('storage/sc/', views.storage_class_list, name='k8s_storage_class_list'),
+    # === 操作接口 ===
+    path('storage/pvc/create/', views.pvc_create, name='k8s_pvc_create'),
+    path('storage/api/', views.storage_resource_api, name='k8s_storage_api'),
+    # === cm管理 ===
+    path('configmap/', views.configmap_list, name='k8s_configmap_list'),
+    path('configmap/api/', views.configmap_api, name='k8s_configmap_api'),
+
+    path('node/image_ops/', views.node_image_ops, name='k8s_node_image_ops'),
 ]

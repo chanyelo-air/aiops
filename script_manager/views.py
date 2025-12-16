@@ -1,215 +1,297 @@
-import json
-import threading
-from django.shortcuts import render, redirect, get_object_or_404
+from django.shortcuts import render, get_object_or_404
 from django.http import JsonResponse
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.csrf import csrf_exempt
-from django.http import HttpResponseForbidden
-# 引入相关模型
-from .models import Script, ScriptLog
-from cmdb.models import Server
+from .models import Script, ScriptHistory, TaskExecution, TaskLog
+from cmdb.models import ServerGroup, Server
+from .tasks import execute_script_task
+import json
+import re
 from ai_ops.models import AIModel
 from ai_ops.utils import ask_ai
-
-# 引入异步工具 (确保你已经创建了 script_manager/utils.py)
-from .utils import run_task_in_background
-
-
-# ===========================
-# 1. 脚本管理 (CRUD)
-# ===========================
-
 @login_required
 def script_list(request):
+    """脚本列表页"""
     scripts = Script.objects.all().order_by('-updated_at')
-    # 这里假设你的 Server 模型有 status 字段，如果没有请去掉 filter
-    servers = Server.objects.filter(status='Running')
-    return render(request, 'script_manager/list.html', {
-        'scripts': scripts,
-        'servers': servers
-    })
+    return render(request, 'script_manager/script_list.html', {'scripts': scripts})
 
 
 @login_required
-def script_add(request):
-    if not (request.user.is_superuser or request.user.has_perm('script_manager.add_script')):
-        return HttpResponseForbidden("权限不足：需要添加脚本权限")
-    if request.method == 'POST':
-        Script.objects.create(
-            name=request.POST.get('name'),
-            script_type=request.POST.get('script_type'),
-            content=request.POST.get('content'),
-            description=request.POST.get('description'),
-            created_by=request.user
-        )
-        return redirect('script_list')
-    return render(request, 'script_manager/form.html', {
-        'page_title': '新建脚本',
-        'ai_models': AIModel.objects.all()
-    })
-
-
-@login_required
-def script_edit(request, pk):
-    if not (request.user.is_superuser or request.user.has_perm('script_manager.change_script')):
-        return HttpResponseForbidden("权限不足")
-    script = get_object_or_404(Script, pk=pk)
-    if request.method == 'POST':
-        script.name = request.POST.get('name')
-        script.script_type = request.POST.get('script_type')
-        script.content = request.POST.get('content')
-        script.description = request.POST.get('description')
-        script.save()
-        return redirect('script_list')
-    return render(request, 'script_manager/form.html', {
+def script_edit(request, script_id=None):
+    """脚本编辑器页面"""
+    script = None
+    if script_id:
+        script = get_object_or_404(Script, id=script_id)
+    ai_models = AIModel.objects.all()
+    return render(request, 'script_manager/script_edit.html', {
         'script': script,
-        'page_title': '编辑脚本',
-        'ai_models': AIModel.objects.all()
+        'ai_models': ai_models  # 传递模型列表
     })
 
-
-@login_required
-def script_delete(request, pk):
-    if not (request.user.is_superuser or request.user.has_perm('script_manager.change_script')):
-        return HttpResponseForbidden("权限不足")
-    get_object_or_404(Script, pk=pk).delete()
-    return redirect('script_list')
-
-@login_required
-def script_detail(request, pk):
-    """脚本详情页 (只读)"""
-    script = get_object_or_404(Script, pk=pk)
-    return render(request, 'script_manager/detail.html', {
-        'script': script,
-        'page_title': '脚本详情'
-    })
-# ===========================
-# 2. AI 脚本优化
-# ===========================
 
 @login_required
 @csrf_exempt
-def script_optimize(request):
-    if not request.user.is_superuser:
-        return JsonResponse({'status': False, 'msg': '权限不足'})
-
-    if request.method != 'POST':
-        return JsonResponse({'status': False, 'msg': 'Method not allowed'})
-
-    code = request.POST.get('content')
-    lang = request.POST.get('script_type', 'bash')
-    model_id = request.POST.get('model_id')
-
-    if not code: return JsonResponse({'status': False, 'msg': '脚本内容为空'})
-
-    prompt = f"""
-    你是一个资深的 DevOps 工程师。请优化以下 {lang} 脚本。
-    原始内容:
-    ```
-    {code}
-    ```
-    请按 JSON 格式返回：{{ "optimized_code": "...", "explanation": "..." }}
-    """
-
-    result = ask_ai(prompt, model_id=model_id, system_role="You are a script optimizer.")
-
-    if 'error' in result:
-        return JsonResponse({'status': False, 'msg': result['error']})
-
-    try:
-        raw_json = result['content'].replace('```json', '').replace('```', '').strip()
-        ai_data = json.loads(raw_json)
-        return JsonResponse({'status': True, 'data': ai_data})
-    except json.JSONDecodeError:
-        return JsonResponse({'status': True, 'data': {
-            'optimized_code': code,
-            'explanation': result['content']
-        }})
-
-
-# ===========================
-# 3. 核心升级：异步批量执行
-# ===========================
-
-@login_required
-@csrf_exempt
-def script_execute(request):
-    """
-    提交执行任务：创建日志记录 -> 启动后台线程 -> 立即返回
-    """
-    if request.method != 'POST':
-        return JsonResponse({'status': False, 'msg': 'Method not allowed'})
-
+def script_api(request):
+    """脚本增删改查 API"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+    action = request.POST.get('action')
     script_id = request.POST.get('script_id')
-    server_ids = request.POST.getlist('server_ids[]')
 
-    if not script_id or not server_ids:
-        return JsonResponse({'status': False, 'msg': '参数缺失'})
-
-    script = get_object_or_404(Script, id=script_id)
-    servers = Server.objects.filter(id__in=server_ids)
-
-    if not servers.exists():
-        return JsonResponse({'status': False, 'msg': '未找到有效的服务器'})
-
-    # 1. 创建日志 (状态: running)
-    script_log = ScriptLog.objects.create(
-        script=script,
-        user=request.user,
-        target_servers=",".join([s.hostname for s in servers]),
-        status='running',
-        output='任务已提交后台，正在初始化执行环境...'
-    )
-
-    # 2. 启动线程 (后台执行)
     try:
-        task_thread = threading.Thread(
-            target=run_task_in_background,
-            args=(script_log.id, script.content, script.script_type, list(servers))
-        )
-        task_thread.daemon = True
-        task_thread.start()
+        if action == 'save':
+            name = request.POST.get('name')
+            stype = request.POST.get('type')
+            content = request.POST.get('content')
+            memo = request.POST.get('memo', 'Update')
 
-        return JsonResponse({
-            'status': True,
-            'msg': '指令已转入后台异步执行',
-            'task_id': script_log.id
-        })
+            if script_id:
+                script = Script.objects.get(id=script_id)
+                if script.content != content:
+                    last = script.history.first()
+                    ver = (last.version + 1) if last else 1
+                    ScriptHistory.objects.create(script=script, version=ver, content=script.content,
+                                                 created_by=request.user.username, memo=memo)
+                script.content = content
+                script.name = name
+                script.script_type = stype
+                script.save()
+            else:
+                script = Script.objects.create(name=name, script_type=stype, content=content,
+                                               created_by=request.user.username, description=memo)
+                ScriptHistory.objects.create(script=script, version=1, content=content,
+                                             created_by=request.user.username, memo="Initial")
+            return JsonResponse({'status': True, 'msg': '保存成功', 'script_id': script.id})
+
+        elif action == 'history_list':
+            hists = ScriptHistory.objects.filter(script_id=script_id).values('id', 'version', 'created_at',
+                                                                             'created_by', 'memo')
+            return JsonResponse({'status': True, 'data': list(hists)})
+
+        elif action == 'get_history':
+            h = ScriptHistory.objects.get(id=request.POST.get('history_id'))
+            return JsonResponse({'status': True, 'content': h.content})
+
+        elif action == 'delete':
+            Script.objects.filter(id=script_id).delete()
+            return JsonResponse({'status': True, 'msg': '已删除'})
 
     except Exception as e:
-        script_log.status = 'failed'
-        script_log.output = f"线程启动失败: {str(e)}"
-        script_log.save()
-        return JsonResponse({'status': False, 'msg': f'启动失败: {str(e)}'})
+        return JsonResponse({'status': False, 'msg': str(e)})
+    return JsonResponse({'status': False})
 
 
-# ===========================
-# 4. ★ 你缺失的部分：状态轮询接口
-# ===========================
+# === 任务执行相关 ===
 
 @login_required
-def script_execute_status(request):
-    """
-    前端 JS 轮询此接口，获取最新日志和状态
-    """
-    task_id = request.GET.get('task_id')
-    if not task_id:
-        return JsonResponse({'status': False, 'msg': 'Task ID is required'})
+def task_create(request, script_id):
+    """执行向导"""
+    script = get_object_or_404(Script, id=script_id)
+    groups = ServerGroup.objects.all()
+    var_pattern = re.compile(r'\{\{\s*(\w+)\s*\}\}')
+    variables = list(set(var_pattern.findall(script.content)))
+    return render(request, 'script_manager/task_create.html',
+                  {'script': script, 'groups': groups, 'variables': variables})
+
+
+@login_required
+@csrf_exempt
+def task_submit_api(request):
+    """[关键修复] 提交任务 API"""
+    if request.method != 'POST': return JsonResponse({'status': False})
 
     try:
-        # 获取任务日志
-        log = ScriptLog.objects.get(id=task_id)
+        data = json.loads(request.body)
+        script_id = data.get('script_id')
+        server_ids = data.get('server_ids', [])
+        params = data.get('params', {})
+        concurrency = int(data.get('concurrency', 5))
+        timeout = int(data.get('timeout', 60))
 
-        # 简单权限控制：如果需要限制只能看自己的，取消下面注释
-        # if log.user != request.user:
-        #     return JsonResponse({'status': False, 'msg': 'Permission Denied'})
+        if not server_ids:
+            return JsonResponse({'status': False, 'msg': '请至少选择一台主机'})
 
-        return JsonResponse({
-            'status': True,
-            'task_status': log.status,  # running / success / failed
-            'output': log.output,  # 实时日志
-        })
-    except ScriptLog.DoesNotExist:
-        return JsonResponse({'status': False, 'msg': '任务不存在'})
+        script = Script.objects.get(id=script_id)
+
+        # 1. 创建主任务 (注意这里直接写入 total_count)
+        task = TaskExecution.objects.create(
+            script=script,
+            user=request.user.username,
+            params=params,
+            concurrency=concurrency,
+            timeout=timeout,
+            total_count=len(server_ids)  # <--- 必须设置，否则前端显示 0
+        )
+
+        target_servers = Server.objects.filter(id__in=server_ids)
+        task.target_servers.set(target_servers)
+
+        # 2. [关键] 立即创建子任务日志 (状态 Pending)
+        # 这样即使 Celery 没跑，页面上也能看到列表
+        logs = []
+        for s in target_servers:
+            logs.append(TaskLog(execution=task, server=s, status='Pending'))
+        TaskLog.objects.bulk_create(logs)
+
+        # 3. 发送给 Celery
+        execute_script_task.delay(task.id)
+
+        return JsonResponse({'status': True, 'task_id': task.id})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
 
 
+@login_required
+def task_detail(request, task_id):
+    """
+    任务详情页 (双重保险版)
+    """
+    task = get_object_or_404(TaskExecution, id=task_id)
+
+    # [新增] 直接获取日志对象，传给模板渲染初始状态
+    # 这样即使 AJAX 还没跑，页面上也会有数据
+    initial_logs = task.logs.select_related('server').all().order_by('id')
+
+    return render(request, 'script_manager/task_detail.html', {
+        'task': task,
+        'initial_logs': initial_logs  # 传递给模板
+    })
+
+@login_required
+def task_result_api(request):
+    """结果轮询接口"""
+    task_id = request.GET.get('task_id')
+    task = get_object_or_404(TaskExecution, id=task_id)
+
+    # 获取日志列表
+    logs = list(task.logs.values('server__hostname', 'server__ip_address', 'status', 'exit_code', 'id'))
+
+    return JsonResponse({
+        'status': True,
+        'is_finished': task.is_finished,
+        'summary': {
+            'total': task.total_count,
+            'success': task.success_count,
+            'failed': task.failed_count,
+            'waiting': task.total_count - task.success_count - task.failed_count
+        },
+        'logs': logs
+    })
+
+
+@login_required
+@csrf_exempt
+def task_log_content(request):
+    """获取详细日志"""
+    log_id = request.POST.get('log_id')
+    log = TaskLog.objects.get(id=log_id)
+    return JsonResponse({'status': True, 'stdout': log.stdout, 'stderr': log.stderr})
+
+
+@login_required
+@csrf_exempt
+def script_ai_api(request):
+    """
+    脚本编辑器 AI 助手接口
+    支持：生成(generate)、解释(explain)、审计(check)、优化(optimize)
+    """
+    if request.method != 'POST':
+        return JsonResponse({'status': False, 'msg': 'Method not allowed'})
+
+    action = request.POST.get('action')
+    content = request.POST.get('content')
+    script_type = request.POST.get('type', 'sh')
+    model_id = request.POST.get('model_id')  # [关键] 获取前端传来的模型ID
+
+    if not content:
+        return JsonResponse({'status': False, 'msg': '内容不能为空'})
+
+    lang_map = {'sh': 'Shell (Bash)', 'py': 'Python 3', 'yml': 'Ansible Playbook'}
+    lang = lang_map.get(script_type, 'Shell')
+
+    # 1. 生成脚本
+    if action == 'generate':
+        prompt = f"""
+        你是一个资深的 DevOps 工程师。请根据用户需求生成一段高质量的 {lang} 脚本。
+        【用户需求】：{content}
+        【要求】：
+        1. 直接输出代码，不要包含 ``` 标记。
+        2. 代码应当包含适当的中文注释。
+        3. 考虑异常处理和安全性。
+        """
+        system_role = "Script Generator"
+
+    # 2. 解释脚本
+    elif action == 'explain':
+        prompt = f"""
+        请用通俗易懂的中文解释以下运维脚本的功能、流程和关键点：
+        【脚本内容】：
+        {content}
+        请按结构回答：
+        1. **功能摘要**
+        2. **执行流程**
+        3. **注意事项**
+        """
+        system_role = "Code Explainer"
+
+    # 3. 审计纠错
+    elif action == 'check':
+        prompt = f"""
+        请作为安全审计专家，Review 以下 {lang} 脚本，查找潜在的语法错误、逻辑漏洞和安全风险。
+        【脚本内容】：
+        {content}
+        【输出格式】：
+        1. **综合评分** (0-100)
+        2. **风险项**
+        3. **优化建议**
+        """
+        system_role = "Security Auditor"
+
+    # 4. [新增] 优化脚本
+    elif action == 'optimize':
+        prompt = f"""
+        请作为一名资深开发专家，重构优化以下 {lang} 脚本。
+
+        【脚本内容】：
+        {content}
+
+        【优化目标】：
+        1. 提高执行效率和代码鲁棒性。
+        2. 增强可读性（添加关键注释）。
+        3. 遵循最佳实践（例如 Shell 脚本增加 set -e，变量加引号等）。
+        4. 如果有潜在 bug，请一并修复。
+
+        【输出要求】：
+        1. 仅输出优化后的完整代码，不要包含 ``` 代码块标记，不要包含多余解释文字。
+        2. 保持原有核心功能逻辑不变。
+        """
+        system_role = "Code Refactor Expert"
+
+    else:
+        return JsonResponse({'status': False, 'msg': '未知操作'})
+
+    # 调用 AI
+    try:
+        result = ask_ai(prompt, model_id=model_id, system_role=system_role)
+        if 'error' in result:
+            return JsonResponse({'status': False, 'msg': result['error']})
+
+        res_content = result['content']
+
+        # [处理] 如果是生成或优化，需要清洗 Markdown 标记
+        if action in ['generate', 'optimize']:
+            res_content = res_content.replace('```python', '').replace('```bash', '').replace('```sh', '').replace(
+                '```yaml', '').replace('```', '').strip()
+
+        return JsonResponse({'status': True, 'data': res_content})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+@login_required
+def task_list(request):
+    """
+    执行历史列表页
+    """
+    # 获取最近的 50 条记录，按时间倒序
+    tasks = TaskExecution.objects.select_related('script').all().order_by('-start_time')[:50]
+    return render(request, 'script_manager/task_list.html', {'tasks': tasks})

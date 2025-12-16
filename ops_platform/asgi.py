@@ -9,14 +9,15 @@ from channels.auth import AuthMiddlewareStack
 from channels.routing import ProtocolTypeRouter, URLRouter
 import cmdb.routing
 import k8s_manager.routing
-
+import script_manager.routing
 application = ProtocolTypeRouter({
     "http": get_asgi_application(),
     "websocket": AuthMiddlewareStack(
         URLRouter(
             # 合并两个应用的路由
             cmdb.routing.websocket_urlpatterns +
-            k8s_manager.routing.websocket_urlpatterns
+            k8s_manager.routing.websocket_urlpatterns +
+            script_manager.routing.websocket_urlpatterns
         )
     ),
 })

@@ -30,7 +30,16 @@
 <div class="card">
     <div class="card-body p-0 table-responsive">
         <table class="table table-hover text-nowrap">
-            <thead><tr><th>Namespace</th><th>Name</th><th>Replicas</th><th>Image</th><th>Age</th><th>操作</th></tr></thead>
+            <thead>
+                <tr>
+                    <th>Namespace</th>
+                    <th>Name</th>
+                    <th>Replicas</th>
+                    <th>Image</th>
+                    <th>Age</th>
+                    <th>操作</th>
+                </tr>
+            </thead>
             <tbody>
                 {% for d in deployments %}
                 <tr>
@@ -42,9 +51,15 @@
                     <td><small class="text-muted">{{ d.image|truncatechars:40 }}</small></td>
                     <td>{{ d.age|date:"Y-m-d H:i" }}</td>
                     <td>
-                        <button class="btn btn-xs btn-primary" onclick="openScaleModal('{{ d.name }}', '{{ d.namespace }}', {{ d.replicas }})">
-                            <i class="fas fa-arrows-alt-h"></i> 扩缩容
-                        </button>
+                        <div class="btn-group">
+                            <button class="btn btn-xs btn-primary" onclick="openScaleModal('{{ d.name }}', '{{ d.namespace }}', {{ d.replicas }})">
+                                <i class="fas fa-arrows-alt-h"></i> 扩缩容
+                            </button>
+                            <a href="{% url 'k8s_workload_detail' %}?kind=Deployment&name={{ d.name }}&namespace={{ d.namespace }}&cluster_id={{ current_cluster.id }}"
+                               class="btn btn-xs btn-info ml-1">
+                                <i class="fas fa-eye"></i> 详情
+                            </a>
+                        </div>
                     </td>
                 </tr>
                 {% empty %}

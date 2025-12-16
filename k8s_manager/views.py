@@ -1,4 +1,9 @@
-import yaml,json,os
+import yaml,json,os,datetime
+import subprocess
+import tempfile
+import shutil
+from cmdb.models import Server
+from cmdb.views import get_secure_ssh_client
 from django.shortcuts import render, redirect, get_object_or_404
 from kubernetes import client as k8s_client
 from django.contrib.auth.decorators import login_required
@@ -15,12 +20,35 @@ from collections import Counter
 from django.db.models import Avg
 from cmdb.models import ServerGroup, ServerGroupAuth
 import paramiko
-import logging
+import logging,yaml
 from ops_platform.celery import app as celery_app
 from .tasks import k8s_node_add_task
-import time
+from django.core.cache import cache
 from celery.result import AsyncResult
 from cmdb.models import Server
+import base64
+from kubernetes import client
+from .models import ConfigMapHistory
+
+# ==========================================
+# 辅助函数：配置 YAML 输出格式
+# ==========================================
+def setup_custom_yaml():
+    """
+    配置 PyYAML使其对多行字符串使用 '|' 风格 (Block Style)
+    这样 Nginx 配置显示就是整洁的多行，而不是一行带 \n 的字符串
+    """
+    def str_presenter(dumper, data):
+        if '\n' in data:  # 如果字符串包含换行符，强制使用 | 风格
+            return dumper.represent_scalar('tag:yaml.org,2002:str', data, style='|')
+        return dumper.represent_scalar('tag:yaml.org,2002:str', data)
+
+    try:
+        yaml.add_representer(str, str_presenter)
+        # 防止 OrderedDict 报错 (如果是从 k8s client 获取的对象)
+        yaml.add_representer(str, str_presenter, Dumper=yaml.SafeDumper)
+    except:
+        pass
 # ==========================================
 # 通用辅助: 获取 K8s 上下文
 # ==========================================
@@ -72,81 +100,100 @@ def get_common_context(request):
 # ==========================================
 # 1. 集群全景看板 (Dashboard) & AI 诊断
 # ==========================================
-@login_required
-def cluster_dashboard(request):
-    ctx = get_common_context(request)
-    if ctx['error']: return render(request, 'k8s/cluster_dashboard.html', ctx)
+login_required
 
-    core_v1 = ctx['core_v1']
-    apps_v1 = ctx['apps_v1']
+
+def cluster_dashboard(request):
+    # 1. 获取上下文 (Context)
+    ctx = get_common_context(request)
+    if ctx['error']:
+        return render(request, 'k8s/cluster_dashboard.html', ctx)
+
     cluster = ctx['current_cluster']
 
+    # === 优化点：定义缓存 Key (按集群ID隔离) ===
+    cache_key = f"k8s_dashboard_stats_{cluster.id}"
+
+    # 2. 尝试从缓存获取数据
+    cached_data = cache.get(cache_key)
+    if cached_data:
+        # 如果缓存命中，合并 ctx 并直接返回
+        # 注意：ctx 中的 core_v1 等客户端对象不能缓存，但统计数据可以
+        ctx.update(cached_data)
+        return render(request, 'k8s/cluster_dashboard.html', ctx)
+
+    # 3. 缓存未命中，执行实时查询 (耗时逻辑)
+    core_v1 = ctx['core_v1']
+    apps_v1 = ctx['apps_v1']
+
     try:
-        # === 1. 节点统计 ===
+        # === (原有逻辑保持不变) ===
+        # A. 节点统计
         nodes = core_v1.list_node().items
         node_stats = {
             'total': len(nodes),
             'ready': sum(1 for n in nodes if any(c.type == 'Ready' and c.status == 'True' for c in n.status.conditions))
         }
         node_stats['not_ready'] = node_stats['total'] - node_stats['ready']
-        ctx['node_stats'] = node_stats
 
-        # === 2. 资源水位 (基于 Agent 数据 - NodeSnapshot) ===
-        # 计算该集群所有节点的平均 CPU/Mem 使用率
+        # B. 资源水位 (DB查询)
         snapshots = NodeSnapshot.objects.filter(cluster_token=cluster.token)
-        usage_stats = snapshots.aggregate(
-            avg_cpu=Avg('cpu_usage'),
-            avg_mem=Avg('mem_usage'),
-            avg_disk=Avg('disk_usage')
-        )
-        ctx['usage'] = {
+        usage_stats = snapshots.aggregate(avg_cpu=Avg('cpu_usage'), avg_mem=Avg('mem_usage'))
+        usage_data = {
             'cpu': round(usage_stats['avg_cpu'] or 0, 1),
-            'mem': round(usage_stats['avg_mem'] or 0, 1),
-            'disk': round(usage_stats['avg_disk'] or 0, 1)
+            'mem': round(usage_stats['avg_mem'] or 0, 1)
         }
 
-        # === 3. Pod 状态统计 ===
+        # C. Pod 统计 (最耗时)
         all_pods = core_v1.list_pod_for_all_namespaces().items
         pod_phases = [p.status.phase for p in all_pods]
-        ctx['pod_stats'] = dict(Counter(pod_phases))
-        ctx['total_pods'] = len(all_pods)
+        pod_stats = dict(Counter(pod_phases))
 
-        # === 4. 工作负载统计 (Ready/Total) ===
-        # Deployment
+        # D. Workloads
         deps = apps_v1.list_deployment_for_all_namespaces().items
-        ctx['deploy_stats'] = {
+        deploy_stats = {
             'total': len(deps),
             'ready': sum(1 for d in deps if d.status.ready_replicas == d.spec.replicas)
         }
-        # StatefulSet
+
         stss = apps_v1.list_stateful_set_for_all_namespaces().items
-        ctx['sts_stats'] = {
+        sts_stats = {
             'total': len(stss),
             'ready': sum(1 for s in stss if s.status.ready_replicas == s.spec.replicas)
         }
 
-        # === 5. 核心组件健康度 (kube-system) ===
+        # E. 组件健康度
         comp_map = {}
         target_components = ['kube-apiserver', 'kube-controller-manager', 'kube-scheduler', 'etcd', 'coredns']
         sys_pods = core_v1.list_namespaced_pod('kube-system').items
-
         for name in target_components:
-            # 查找包含该名字的 Pod
             matched_pods = [p for p in sys_pods if name in p.metadata.name]
-            if not matched_pods:
-                status = 'Unknown'
-            else:
-                # 只要有一个不是 Running 就算 Unhealthy
-                status = 'Healthy' if all(p.status.phase == 'Running' for p in matched_pods) else 'Unhealthy'
+            status = 'Healthy' if matched_pods and all(
+                p.status.phase == 'Running' for p in matched_pods) else 'Unhealthy'
             comp_map[name] = status
 
-        ctx['components'] = comp_map
-
-        # === 6. 告警事件 ===
+        # F. 告警事件
         events = core_v1.list_event_for_all_namespaces(limit=20).items
-        # 按时间倒序
         events.sort(key=lambda x: x.last_timestamp or x.event_time or x.metadata.creation_timestamp, reverse=True)
-        ctx['warnings'] = [e for e in events if e.type != 'Normal'][:10]
+        warnings = [e for e in events if e.type != 'Normal'][:10]
+
+        # 4. 构建需要缓存的数据字典
+        stats_data = {
+            'node_stats': node_stats,
+            'usage': usage_data,
+            'pod_stats': pod_stats,
+            'total_pods': len(all_pods),
+            'deploy_stats': deploy_stats,
+            'sts_stats': sts_stats,
+            'components': comp_map,
+            'warnings': warnings
+        }
+
+        # === 优化点：写入缓存 (有效期 30 秒) ===
+        cache.set(cache_key, stats_data, 30)
+
+        # 更新上下文
+        ctx.update(stats_data)
 
     except Exception as e:
         ctx['error'] = f"Dashboard Load Error: {str(e)}"
@@ -200,6 +247,7 @@ def node_list(request):
         nodes = ctx['core_v1'].list_node().items
         data = []
         for n in nodes:
+            is_unschedulable = n.spec.unschedulable if n.spec.unschedulable else False
             status = "NotReady"
             reason = ""
             for c in n.status.conditions:
@@ -219,7 +267,8 @@ def node_list(request):
                 'version': n.status.node_info.kubelet_version,
                 'os': n.status.node_info.os_image,
                 'age': n.metadata.creation_timestamp,
-                'reason': reason
+                'reason': reason,
+                'unschedulable': is_unschedulable,
             })
         ctx['nodes'] = data
     except Exception as e:
@@ -435,19 +484,41 @@ def cluster_delete(request, pk):
 @login_required
 def resource_create(request):
     ctx = get_common_context(request)
+
     if request.method == 'POST':
         yaml_content = request.POST.get('yaml_content')
-        v1 = ctx['core_v1']
+
+        # === 修改点：优先从表单获取目标集群 ID ===
+        target_cluster_id = request.POST.get('cluster_id')
+
+        if target_cluster_id:
+            # 如果前端选择了特定集群，重新获取该集群的 Client
+            v1, _, _, err, target_cluster = get_k8s_client(target_cluster_id)
+            if err:
+                ctx['create_error'] = f"连接目标集群失败: {err}"
+                return render(request, 'k8s/resource_create.html', ctx)
+            # 更新上下文中的 current_cluster 以便页面回显正确状态
+            ctx['current_cluster'] = target_cluster
+        else:
+            # 否则使用 URL 参数中的默认集群
+            v1 = ctx['core_v1']
+
         if v1:
             try:
                 from kubernetes import utils
+                # 执行创建
+                created_count = 0
                 for obj in yaml.safe_load_all(yaml_content):
-                    if obj: utils.create_from_dict(v1.api_client, obj)
-                ctx['create_success'] = "创建成功"
+                    if obj:
+                        utils.create_from_dict(v1.api_client, obj)
+                        created_count += 1
+                ctx['create_success'] = f"成功在 [{ctx['current_cluster'].name}] 创建 {created_count} 个资源"
             except Exception as e:
-                ctx['create_error'] = str(e)
-    return render(request, 'k8s/resource_create.html', ctx)
+                ctx['create_error'] = f"创建失败: {str(e)}"
+        else:
+            ctx['create_error'] = "无法获取集群客户端，请检查集群配置"
 
+    return render(request, 'k8s/resource_create.html', ctx)
 
 @login_required
 @csrf_exempt
@@ -945,6 +1016,7 @@ def node_add_execute(request):
         # 如果 auto_install=False, k8s_version 将是 None，任务中将安装最新版本
         task = k8s_node_add_task.delay(server_ids, join_command, auto_install, k8s_version)
 
+
         # === 修改点：返回 task_id ===
         return JsonResponse({
             'status': True,
@@ -954,3 +1026,1197 @@ def node_add_execute(request):
     except Exception as e:
         logger.error(f"任务提交失败: {str(e)}")
         return JsonResponse({'status': False, 'msg': f"任务提交失败: {str(e)}"})
+
+
+@login_required
+def secret_list(request):
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/secret_list.html', ctx)
+
+    try:
+        ns = ctx['current_namespace']
+        # 根据是否选择了 Namespace 获取列表
+        if ns:
+            items = ctx['core_v1'].list_namespaced_secret(ns).items
+        else:
+            items = ctx['core_v1'].list_secret_for_all_namespaces().items
+
+        data = []
+        for s in items:
+            # 统计 Keys，不直接显示明文内容以保密
+            keys = list(s.data.keys()) if s.data else []
+            data.append({
+                'name': s.metadata.name,
+                'namespace': s.metadata.namespace,
+                'type': s.type,  # e.g. Opaque, kubernetes.io/tls
+                'keys': keys,
+                'key_count': len(keys),
+                'age': s.metadata.creation_timestamp
+            })
+        ctx['secrets'] = data
+    except Exception as e:
+        ctx['error'] = str(e)
+
+    return render(request, 'k8s/secret_list.html', ctx)
+
+
+
+# ==========================================
+# 6. Secret (配置与密钥)
+# ==========================================
+@login_required
+@csrf_exempt
+def secret_create(request):
+    """[AJAX] 创建 Secret"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    try:
+        # 解析前端 JSON 数据
+        req = json.loads(request.body)
+        cluster_id = req.get('cluster_id')
+        name = req.get('name')
+        namespace = req.get('namespace')
+        kv_list = req.get('data', [])  # 格式: [{'key':'k1', 'value':'v1'}, ...]
+
+        if not all([cluster_id, name, namespace]):
+            return JsonResponse({'status': False, 'msg': '参数不完整'})
+
+        v1, _, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        # 构建 Secret Data (需 Base64 编码)
+        secret_data = {}
+        for item in kv_list:
+            k = item.get('key')
+            v = item.get('value')
+            if k and v:
+                # 编码过程: String -> Bytes -> Base64 Bytes -> String
+                encoded_v = base64.b64encode(v.encode('utf-8')).decode('utf-8')
+                secret_data[k] = encoded_v
+
+        # 创建对象
+        body = k8s_client.V1Secret(
+            api_version="v1",
+            kind="Secret",
+            metadata=k8s_client.V1ObjectMeta(name=name, namespace=namespace),
+            type="Opaque",  # 默认创建 Opaque 类型
+            data=secret_data
+        )
+
+        v1.create_namespaced_secret(namespace, body)
+        return JsonResponse({'status': True, 'msg': '创建成功'})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': f"创建失败: {str(e)}"})
+
+
+@login_required
+@csrf_exempt
+def secret_delete(request):
+    """[AJAX] 删除 Secret"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    req = json.loads(request.body)
+    cluster_id = req.get('cluster_id')
+    name = req.get('name')
+    namespace = req.get('namespace')
+
+    v1, _, _, err, _ = get_k8s_client(cluster_id)
+    if err: return JsonResponse({'status': False, 'msg': err})
+
+    try:
+        v1.delete_namespaced_secret(name, namespace)
+        return JsonResponse({'status': True, 'msg': '删除成功'})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+@login_required
+@csrf_exempt
+def secret_detail(request):
+    """[AJAX] 获取 Secret 详情 (解码显示)"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    try:
+        req = json.loads(request.body)
+        cluster_id = req.get('cluster_id')
+        name = req.get('name')
+        namespace = req.get('namespace')
+
+        v1, _, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        secret = v1.read_namespaced_secret(name, namespace)
+
+        # 解码数据以便编辑: Base64 -> Bytes -> String
+        decoded_data = []
+        if secret.data:
+            for k, v in secret.data.items():
+                try:
+                    # K8s 存的是 base64 字符串，需解码
+                    val = base64.b64decode(v).decode('utf-8')
+                except:
+                    val = "[二进制数据或无法解码]"
+                decoded_data.append({'key': k, 'value': val})
+
+        return JsonResponse({'status': True, 'data': decoded_data})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+@login_required
+@csrf_exempt
+def secret_update(request):
+    """[AJAX] 更新 Secret"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    try:
+        req = json.loads(request.body)
+        cluster_id = req.get('cluster_id')
+        name = req.get('name')
+        namespace = req.get('namespace')
+        kv_list = req.get('data', [])
+
+        v1, _, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        # 重新编码数据
+        secret_data = {}
+        for item in kv_list:
+            k = item.get('key')
+            v = item.get('value')
+            if k and v:
+                encoded_v = base64.b64encode(v.encode('utf-8')).decode('utf-8')
+                secret_data[k] = encoded_v
+
+        # 获取现有对象以保留 metadata (如 labels/annotations)
+        existing = v1.read_namespaced_secret(name, namespace)
+        existing.data = secret_data  # 替换 Data 部分
+
+        v1.replace_namespaced_secret(name, namespace, existing)
+        return JsonResponse({'status': True, 'msg': '更新成功'})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+
+# ==========================================
+# 7. 工作负载通用详情 (Deploy, DS, STS)
+# ==========================================
+@login_required
+def workload_detail(request):
+    """
+    通用详情页：支持 Deployment, DaemonSet, StatefulSet
+    功能：展示 Info, Pods, YAML 编辑
+    """
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/workload_detail.html', ctx)
+
+    kind = request.GET.get('kind')  # Deployment, DaemonSet, StatefulSet
+    name = request.GET.get('name')
+    namespace = request.GET.get('namespace')
+
+    if not all([kind, name, namespace]):
+        ctx['error'] = "缺少必要参数 (kind, name, namespace)"
+        return render(request, 'k8s/workload_detail.html', ctx)
+
+    apps_v1 = ctx['apps_v1']
+    core_v1 = ctx['core_v1']
+
+    try:
+        # 1. 根据类型获取对象
+        obj = None
+        if kind == 'Deployment':
+            obj = apps_v1.read_namespaced_deployment(name, namespace)
+        elif kind == 'DaemonSet':
+            obj = apps_v1.read_namespaced_daemon_set(name, namespace)
+        elif kind == 'StatefulSet':
+            obj = apps_v1.read_namespaced_stateful_set(name, namespace)
+
+        if not obj:
+            raise Exception(f"未找到 {kind}: {name}")
+
+        # 2. 生成 YAML 文本 (用于编辑器显示)
+        # 使用 K8s client 自带的 sanitize 方法转为纯字典，再 dump 成 yaml
+        from kubernetes import client
+        api_client = client.ApiClient()
+        obj_dict = api_client.sanitize_for_serialization(obj)
+        # 清理一些不必要的字段 (managedFields 等) 以保持 YAML 简洁
+        if 'metadata' in obj_dict and 'managedFields' in obj_dict['metadata']:
+            del obj_dict['metadata']['managedFields']
+
+        yaml_content = yaml.dump(obj_dict, default_flow_style=False)
+
+        # 3. 获取关联 Pod (通过 Label Selector)
+        selector_str = ""
+        if obj.spec.selector.match_labels:
+            selector_str = ",".join([f"{k}={v}" for k, v in obj.spec.selector.match_labels.items()])
+
+        pods_data = []
+        if selector_str:
+            pod_list = core_v1.list_namespaced_pod(namespace, label_selector=selector_str).items
+            for p in pod_list:
+                pods_data.append({
+                    'name': p.metadata.name,
+                    'namespace': p.metadata.namespace,
+                    'ip': p.status.pod_ip,
+                    'node': p.spec.node_name,
+                    'status': p.status.phase,
+                    'restarts': sum(
+                        c.restart_count for c in p.status.container_statuses) if p.status.container_statuses else 0,
+                    'age': p.metadata.creation_timestamp
+                })
+
+        # 4. 组装上下文
+        ctx['workload'] = {
+            'kind': kind,
+            'name': name,
+            'namespace': namespace,
+            'yaml': yaml_content,
+            'replicas': obj.spec.replicas if hasattr(obj.spec, 'replicas') else '-',
+            'images': [c.image for c in obj.spec.template.spec.containers],
+            'created': obj.metadata.creation_timestamp
+        }
+        ctx['pods'] = pods_data
+
+    except Exception as e:
+        ctx['error'] = str(e)
+
+    return render(request, 'k8s/workload_detail.html', ctx)
+
+
+@login_required
+@csrf_exempt
+def workload_update_yaml(request):
+    """[AJAX] 更新工作负载 YAML"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+    try:
+        data = json.loads(request.body)
+        cluster_id = data.get('cluster_id')
+        kind = data.get('kind')
+        name = data.get('name')
+        namespace = data.get('namespace')
+        yaml_content = data.get('yaml')
+
+        _, apps_v1, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        # 解析 YAML
+        new_obj = yaml.safe_load(yaml_content)
+
+        # 执行替换
+        if kind == 'Deployment':
+            apps_v1.replace_namespaced_deployment(name, namespace, new_obj)
+        elif kind == 'DaemonSet':
+            apps_v1.replace_namespaced_daemon_set(name, namespace, new_obj)
+        elif kind == 'StatefulSet':
+            apps_v1.replace_namespaced_stateful_set(name, namespace, new_obj)
+
+        return JsonResponse({'status': True, 'msg': 'YAML 更新成功，集群正在应用变更...'})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': f"更新失败: {str(e)}"})
+
+
+@login_required
+@csrf_exempt
+def workload_restart(request):
+    """
+    [AJAX] 滚动重启 (Rollout Restart)
+    原理: 修改 annotations 添加 kubectl.kubernetes.io/restartedAt 时间戳
+    """
+    if request.method != 'POST': return JsonResponse({'status': False})
+    try:
+        data = json.loads(request.body)
+        cluster_id = data.get('cluster_id')
+        kind = data.get('kind')
+        name = data.get('name')
+        namespace = data.get('namespace')
+
+        _, apps_v1, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        now = datetime.datetime.utcnow().isoformat()
+        body = {
+            'spec': {
+                'template': {
+                    'metadata': {
+                        'annotations': {
+                            'kubectl.kubernetes.io/restartedAt': now
+                        }
+                    }
+                }
+            }
+        }
+
+        if kind == 'Deployment':
+            apps_v1.patch_namespaced_deployment(name, namespace, body)
+        elif kind == 'DaemonSet':
+            apps_v1.patch_namespaced_daemon_set(name, namespace, body)
+        elif kind == 'StatefulSet':
+            apps_v1.patch_namespaced_stateful_set(name, namespace, body)
+
+        return JsonResponse({'status': True, 'msg': f'{kind} {name} 重启指令已下发'})
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+# k8s_manager/views.py
+
+@login_required
+@csrf_exempt
+def workload_describe(request):
+    """
+    [AJAX] 获取类似 kubectl describe 的详细信息（包含 Events）
+    支持: Deployment, DaemonSet, StatefulSet, Pod, Node
+    """
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    try:
+        data = json.loads(request.body)
+        cluster_id = data.get('cluster_id')
+        kind = data.get('kind')
+        name = data.get('name')
+        namespace = data.get('namespace')  # Node 类型时此字段可能为空
+
+        core_v1, apps_v1, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        obj = None
+        events = []
+
+        # 1. 获取对象详情 & 事件
+        if kind == 'Node':
+            # Node 是集群资源，无 Namespace
+            obj = core_v1.read_node(name)
+            # 获取 Node 相关事件 (通常涉及该 Node 的事件)
+            field_selector = f"involvedObject.name={name},involvedObject.kind=Node"
+            events = core_v1.list_event_for_all_namespaces(field_selector=field_selector).items
+
+        else:
+            # Namespaced 资源
+            if not namespace:
+                return JsonResponse({'status': False, 'msg': 'Namespace is required for this resource'})
+
+            if kind == 'Deployment':
+                obj = apps_v1.read_namespaced_deployment(name, namespace)
+            elif kind == 'DaemonSet':
+                obj = apps_v1.read_namespaced_daemon_set(name, namespace)
+            elif kind == 'StatefulSet':
+                obj = apps_v1.read_namespaced_stateful_set(name, namespace)
+            elif kind == 'Pod':
+                obj = core_v1.read_namespaced_pod(name, namespace)
+
+            if obj:
+                # 获取 Namespaced 事件
+                field_selector = f"involvedObject.name={name},involvedObject.namespace={namespace},involvedObject.kind={kind}"
+                events = core_v1.list_namespaced_event(namespace, field_selector=field_selector).items
+
+        if not obj:
+            return JsonResponse({'status': False, 'msg': f'{kind} {name} Not Found'})
+
+        # 按时间倒序排列事件
+        events.sort(key=lambda x: x.last_timestamp or x.event_time or x.metadata.creation_timestamp, reverse=True)
+
+        # 2. 拼接文本报告
+        lines = []
+        meta = obj.metadata
+        spec = obj.spec
+        status = obj.status
+
+        lines.append(f"Name:         {meta.name}")
+        if kind != 'Node':
+            lines.append(f"Namespace:    {meta.namespace}")
+
+        # Labels & Annotations
+        lines.append(f"Labels:       {json.dumps(meta.labels, indent=2) if meta.labels else '<none>'}")
+        lines.append(f"Annotations:  {json.dumps(meta.annotations, indent=2) if meta.annotations else '<none>'}")
+        lines.append(f"CreationTime: {meta.creation_timestamp}")
+
+        lines.append("\n=== Status & Spec ===")
+
+        # 通用 Conditions 展示
+        if hasattr(status, 'conditions') and status.conditions:
+            lines.append("Conditions:")
+            for c in status.conditions:
+                status_str = "True" if c.status == "True" else "False"
+                lines.append(f"  Type: {c.type:<25} Status: {status_str:<10} Reason: {c.reason}")
+                if c.message:
+                    lines.append(f"    Message: {c.message}")
+
+        # 针对不同类型的特有字段
+        if kind == 'Node':
+            lines.append(f"\nAddresses:")
+            for addr in status.addresses:
+                lines.append(f"  {addr.type}: {addr.address}")
+            lines.append(f"\nCapacity:")
+            lines.append(
+                f"  CPU: {status.capacity.get('cpu')} | Memory: {status.capacity.get('memory')} | Pods: {status.capacity.get('pods')}")
+            lines.append(f"Info:")
+            lines.append(
+                f"  OS: {status.node_info.os_image} | Kernel: {status.node_info.kernel_version} | Kubelet: {status.node_info.kubelet_version}")
+            if spec.taints:
+                lines.append(f"Taints: {spec.taints}")
+            if spec.unschedulable:
+                lines.append(f"Unschedulable: {spec.unschedulable}")
+
+        elif kind == 'Deployment':
+            lines.append(
+                f"\nReplicas: {spec.replicas} desired | {status.updated_replicas} updated | {status.total_replicas} total | {status.available_replicas} available | {status.unavailable_replicas or 0} unavailable")
+
+        elif kind == 'Pod':
+            lines.append(f"\nPhase: {status.phase}")
+            lines.append(f"IP: {status.pod_ip}")
+            lines.append(f"Node: {spec.node_name}")
+            lines.append("\nContainers:")
+            for c in status.container_statuses or []:
+                state_str = ""
+                if c.state.running:
+                    state_str = f"Running (Started: {c.state.running.started_at})"
+                elif c.state.waiting:
+                    state_str = f"Waiting (Reason: {c.state.waiting.reason})"
+                elif c.state.terminated:
+                    state_str = f"Terminated (Reason: {c.state.terminated.reason}, ExitCode: {c.state.terminated.exit_code})"
+
+                lines.append(f"  {c.name}:")
+                lines.append(f"    State: {state_str}")
+                lines.append(f"    Restarts: {c.restart_count}")
+                lines.append(f"    Image: {c.image}")
+
+        lines.append("\n=== Events ===")
+        if not events:
+            lines.append("<No Events found>")
+        else:
+            lines.append(f"{'Type':<10} {'Reason':<20} {'Age':<20} {'Message'}")
+            lines.append("-" * 100)
+            for e in events:
+                event_time = e.last_timestamp or e.event_time or e.metadata.creation_timestamp
+                time_str = event_time.strftime("%Y-%m-%d %H:%M:%S") if event_time else "Unknown"
+                lines.append(f"{e.type:<10} {e.reason:<20} {time_str:<20} {e.message}")
+
+        return JsonResponse({'status': True, 'describe': "\n".join(lines)})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+# ==========================================
+# 8. Helm 应用商店 (Helm Chart Manager)
+# ==========================================
+
+def _run_helm(cluster_id, args):
+    """
+    Helm 命令执行封装
+    :param cluster_id: 集群ID (用于获取 Kubeconfig)
+    :param args: 命令参数列表 (如 ['list', '-A'])
+    """
+    if not shutil.which('helm'):
+        return False, "服务器未安装 Helm 客户端 (Please install helm first)"
+
+    # 获取集群配置
+    try:
+        cluster = K8sCluster.objects.get(id=cluster_id)
+    except K8sCluster.DoesNotExist:
+        return False, "Cluster not found"
+
+    # 创建临时 Kubeconfig 文件
+    # 注意：Helm 需要文件路径作为 --kubeconfig 参数
+    with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.yaml') as tmp:
+        tmp.write(cluster.kubeconfig)
+        tmp_path = tmp.name
+
+    try:
+        # 构造完整命令: helm --kubeconfig /tmp/xxx [args...]
+        cmd = ['helm', '--kubeconfig', tmp_path] + args
+
+        # 针对 repo 命令，不需要 kubeconfig (它是本地配置)，但加上也无妨
+        # 执行命令
+        res = subprocess.run(cmd, capture_output=True, text=True)
+
+        if res.returncode != 0:
+            return False, res.stderr
+        return True, res.stdout
+    except Exception as e:
+        return False, str(e)
+    finally:
+        # 清理临时文件
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+@login_required
+def helm_store_index(request):
+    """Helm 商店主页"""
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/helm_store.html', ctx)
+    return render(request, 'k8s/helm_store.html', ctx)
+
+
+@login_required
+@csrf_exempt
+def helm_repo_api(request):
+    # === 修复 1: 检查 Helm 是否存在 ===
+    if not shutil.which('helm'):
+        return JsonResponse({'status': False, 'msg': '服务器未安装 Helm，请联系管理员安装 (WinError 2)'})
+
+    if request.method == 'GET':
+        try:
+            # 增加 shell=True 在 Windows 下有时能解决路径问题，但在 Linux 不建议
+            # 这里保持 subprocess.run，依靠 shutil.which 做前置检查
+            res = subprocess.run(['helm', 'repo', 'list', '-o', 'json'], capture_output=True, text=True)
+            if res.returncode != 0:
+                return JsonResponse({'status': True, 'data': []})
+            return JsonResponse({'status': True, 'data': json.loads(res.stdout)})
+        except Exception as e:
+            return JsonResponse({'status': False, 'msg': f"执行出错: {str(e)}"})
+
+    elif request.method == 'POST':
+        action = request.POST.get('action')
+        name = request.POST.get('name')
+        url = request.POST.get('url')
+
+        try:
+            if action == 'add':
+                if not name or not url: return JsonResponse({'status': False, 'msg': '缺少参数'})
+                res = subprocess.run(['helm', 'repo', 'add', name, url], capture_output=True, text=True)
+                if res.returncode == 0:
+                    subprocess.run(['helm', 'repo', 'update'], capture_output=True)
+                    return JsonResponse({'status': True, 'msg': '仓库添加成功'})
+                return JsonResponse({'status': False, 'msg': res.stderr})
+
+            elif action == 'delete':
+                res = subprocess.run(['helm', 'repo', 'remove', name], capture_output=True, text=True)
+                return JsonResponse(
+                    {'status': res.returncode == 0, 'msg': res.stderr if res.returncode != 0 else '删除成功'})
+        except Exception as e:
+            return JsonResponse({'status': False, 'msg': str(e)})
+
+    return JsonResponse({'status': False})
+
+
+@login_required
+@csrf_exempt
+def helm_chart_api(request):
+    # === 修复 2: 检查 Helm 是否存在 ===
+    if not shutil.which('helm'):
+        return JsonResponse({'status': False, 'msg': '服务器未安装 Helm'})
+
+    action = request.GET.get('action')
+
+    try:
+        if action == 'search':
+            keyword = request.GET.get('keyword', '')
+            cmd = ['helm', 'search', 'repo', keyword, '-o', 'json']
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0:
+                return JsonResponse({'status': True, 'data': json.loads(res.stdout)})
+            return JsonResponse({'status': False, 'msg': res.stderr})
+
+        elif action == 'values':
+            chart = request.GET.get('chart')
+            res = subprocess.run(['helm', 'show', 'values', chart], capture_output=True, text=True)
+            if res.returncode == 0:
+                return JsonResponse({'status': True, 'values': res.stdout})
+            return JsonResponse({'status': False, 'msg': res.stderr})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+    return JsonResponse({'status': False})
+
+
+@login_required
+@csrf_exempt
+def helm_release_api(request):
+    """[AJAX] 发布管理: List / Install / Uninstall"""
+    cluster_id = request.POST.get('cluster_id') or request.GET.get('cluster_id')
+    if not cluster_id: return JsonResponse({'status': False, 'msg': 'Cluster ID Required'})
+
+    if request.method == 'GET':
+        # helm list -A -o json
+        success, out = _run_helm(cluster_id, ['list', '-A', '-o', 'json'])
+        if success:
+            return JsonResponse({'status': True, 'data': json.loads(out)})
+        return JsonResponse({'status': False, 'msg': out})
+
+    elif request.method == 'POST':
+        action = request.POST.get('action')
+
+        if action == 'install':
+            release_name = request.POST.get('name')
+            chart = request.POST.get('chart')
+            namespace = request.POST.get('namespace', 'default')
+            values_yaml = request.POST.get('values', '')
+
+            # 将 values 写入临时文件
+            with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.yaml') as f:
+                f.write(values_yaml)
+                val_path = f.name
+
+            try:
+                # helm install name chart -n ns -f values.yaml --create-namespace
+                cmd = ['install', release_name, chart, '-n', namespace, '-f', val_path, '--create-namespace']
+                success, out = _run_helm(cluster_id, cmd)
+                if success:
+                    return JsonResponse({'status': True, 'msg': f'部署成功: {out}'})
+                return JsonResponse({'status': False, 'msg': out})
+            finally:
+                os.remove(val_path)
+
+        elif action == 'uninstall':
+            name = request.POST.get('name')
+            ns = request.POST.get('namespace')
+            cmd = ['uninstall', name, '-n', ns]
+            success, out = _run_helm(cluster_id, cmd)
+            return JsonResponse({'status': success, 'msg': out})
+
+    return JsonResponse({'status': False})
+
+
+# ==========================================
+# 9. 存储管理 (Storage)
+# ==========================================
+
+@login_required
+def pvc_list(request):
+    """PVC 列表 (Namespace 级别)"""
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/pvc_list.html', ctx)
+
+    core_v1 = ctx['core_v1']
+    namespace = ctx['current_namespace']
+
+    try:
+        # 1. 获取 PVC
+        if namespace:
+            pvcs = core_v1.list_namespaced_persistent_volume_claim(namespace).items
+        else:
+            pvcs = core_v1.list_persistent_volume_claim_for_all_namespaces().items
+
+        # 2. 获取 Pods 以建立 "PVC -> Pod" 的反向关联
+        # (即：谁在使用这个 PVC？)
+        pvc_pod_map = {}
+        if namespace:
+            pods = core_v1.list_namespaced_pod(namespace).items
+        else:
+            pods = core_v1.list_pod_for_all_namespaces().items
+
+        for p in pods:
+            if not p.spec.volumes: continue
+            for vol in p.spec.volumes:
+                if vol.persistent_volume_claim:
+                    claim_name = vol.persistent_volume_claim.claim_name
+                    # 如果是全命名空间视图，key 需要包含 namespace
+                    key = claim_name if namespace else f"{p.metadata.namespace}/{claim_name}"
+
+                    if key not in pvc_pod_map: pvc_pod_map[key] = []
+                    pvc_pod_map[key].append(p.metadata.name)
+
+        data = []
+        for item in pvcs:
+            key = item.metadata.name if namespace else f"{item.metadata.namespace}/{item.metadata.name}"
+
+            data.append({
+                'name': item.metadata.name,
+                'namespace': item.metadata.namespace,
+                'status': item.status.phase,
+                'capacity': item.status.capacity.get('storage') if item.status.capacity else '-',
+                'access_modes': item.spec.access_modes,
+                'storage_class': item.spec.storage_class_name,
+                'volume': item.spec.volume_name,  # 绑定的 PV 名
+                'age': item.metadata.creation_timestamp,
+                'mounted_by': pvc_pod_map.get(key, [])  # 使用该 PVC 的 Pod 列表
+            })
+
+        ctx['pvcs'] = data
+
+    except Exception as e:
+        ctx['error'] = str(e)
+
+    return render(request, 'k8s/pvc_list.html', ctx)
+
+
+@login_required
+def pv_list(request):
+    """PV 列表 (Cluster 级别)"""
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/pv_list.html', ctx)
+
+    try:
+        pvs = ctx['core_v1'].list_persistent_volume().items
+        data = []
+        for item in pvs:
+            # 1. 获取绑定的 PVC
+            claim_info = "-"
+            if item.spec.claim_ref:
+                claim_info = f"{item.spec.claim_ref.namespace}/{item.spec.claim_ref.name}"
+
+            # 2. 解析底层存储来源 (NFS/HostPath/CSI/RBD...)
+            source_type = "Unknown"
+            source_detail = ""
+
+            if item.spec.nfs:
+                source_type = "NFS"
+                source_detail = f"{item.spec.nfs.server}:{item.spec.nfs.path}"
+            elif item.spec.host_path:
+                source_type = "HostPath"
+                source_detail = item.spec.host_path.path
+            elif item.spec.csi:
+                source_type = "CSI"
+                source_detail = f"{item.spec.csi.driver} ({item.spec.csi.volume_handle})"
+            elif item.spec.local:
+                source_type = "Local"
+                source_detail = item.spec.local.path
+
+            data.append({
+                'name': item.metadata.name,
+                'status': item.status.phase,
+                'capacity': item.spec.capacity.get('storage') if item.spec.capacity else '-',
+                'access_modes': item.spec.access_modes,
+                'reclaim_policy': item.spec.persistent_volume_reclaim_policy,
+                'storage_class': item.spec.storage_class_name,
+                'claim': claim_info,
+                'source_type': source_type,
+                'source_detail': source_detail,
+                'age': item.metadata.creation_timestamp
+            })
+        ctx['pvs'] = data
+    except Exception as e:
+        ctx['error'] = str(e)
+
+    return render(request, 'k8s/pv_list.html', ctx)
+
+
+@login_required
+def storage_class_list(request):
+    """StorageClass 列表"""
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/storageclass_list.html', ctx)
+
+    try:
+        # StorageClass 属于 storage.k8s.io API 组
+        storage_v1 = client.StorageV1Api(ctx['core_v1'].api_client)
+        scs = storage_v1.list_storage_class().items
+
+        data = []
+        for item in scs:
+            data.append({
+                'name': item.metadata.name,
+                'provisioner': item.provisioner,
+                'reclaim_policy': item.reclaim_policy,
+                'binding_mode': item.volume_binding_mode,
+                'age': item.metadata.creation_timestamp
+            })
+        ctx['scs'] = data
+    except Exception as e:
+        ctx['error'] = str(e)
+
+    return render(request, 'k8s/storageclass_list.html', ctx)
+
+
+# ==========================================
+# 存储资源操作 (CRUD)
+# ==========================================
+
+@login_required
+@csrf_exempt
+def pvc_create(request):
+    """[AJAX] PVC 快速创建 (表单)"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    try:
+        data = json.loads(request.body)
+        cluster_id = data.get('cluster_id')
+        ns = data.get('namespace')
+        name = data.get('name')
+        sc = data.get('storage_class')
+        size = data.get('size')  # e.g. "10Gi"
+        mode = data.get('access_mode')  # e.g. "ReadWriteOnce"
+
+        core_v1, _, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        # 构造 PVC 对象
+        body = client.V1PersistentVolumeClaim(
+            api_version="v1",
+            kind="PersistentVolumeClaim",
+            metadata=client.V1ObjectMeta(name=name, namespace=ns),
+            spec=client.V1PersistentVolumeClaimSpec(
+                access_modes=[mode],
+                resources=client.V1ResourceRequirements(
+                    requests={"storage": size}
+                ),
+                storage_class_name=sc if sc else None
+            )
+        )
+
+        core_v1.create_namespaced_persistent_volume_claim(ns, body)
+        return JsonResponse({'status': True, 'msg': 'PVC 创建成功'})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+
+@login_required
+@csrf_exempt
+def storage_resource_api(request):
+    """
+    [AJAX] 存储资源通用操作: GetYAML / Update / Delete
+    支持: PersistentVolume (pv), PersistentVolumeClaim (pvc), StorageClass (sc)
+    """
+    cluster_id = request.GET.get('cluster_id') or request.POST.get('cluster_id')
+    kind = request.GET.get('kind') or request.POST.get('kind')  # pv, pvc, sc
+    name = request.GET.get('name') or request.POST.get('name')
+    namespace = request.GET.get('namespace') or request.POST.get('namespace')
+    action = request.GET.get('action') or request.POST.get('action')  # get_yaml, update, delete
+
+    if not all([cluster_id, kind, name, action]):
+        return JsonResponse({'status': False, 'msg': '参数缺失'})
+
+    core_v1, _, _, err, _ = get_k8s_client(cluster_id)
+    if err: return JsonResponse({'status': False, 'msg': err})
+
+    # StorageClass 需要单独的 API Client
+    storage_v1 = client.StorageV1Api(core_v1.api_client)
+
+    try:
+        # --- 1. Get YAML ---
+        if action == 'get_yaml':
+            obj = None
+            if kind == 'pvc':
+                obj = core_v1.read_namespaced_persistent_volume_claim(name, namespace)
+            elif kind == 'pv':
+                obj = core_v1.read_persistent_volume(name)
+            elif kind == 'sc':
+                obj = storage_v1.read_storage_class(name)
+
+            if not obj: return JsonResponse({'status': False, 'msg': 'Not Found'})
+
+            # 序列化为 YAML
+            _client = client.ApiClient()
+            obj_dict = _client.sanitize_for_serialization(obj)
+            # 清理只读字段
+            if 'metadata' in obj_dict and 'managedFields' in obj_dict['metadata']:
+                del obj_dict['metadata']['managedFields']
+
+            yaml_str = yaml.dump(obj_dict, default_flow_style=False)
+            return JsonResponse({'status': True, 'yaml': yaml_str})
+
+        # --- 2. Delete ---
+        elif action == 'delete':
+            if kind == 'pvc':
+                core_v1.delete_namespaced_persistent_volume_claim(name, namespace)
+            elif kind == 'pv':
+                core_v1.delete_persistent_volume(name)
+            elif kind == 'sc':
+                storage_v1.delete_storage_class(name)
+            return JsonResponse({'status': True, 'msg': '删除指令已下发'})
+
+        # --- 3. Update (Apply YAML) ---
+        elif action == 'update':
+            yaml_content = request.POST.get('yaml')
+            if not yaml_content: return JsonResponse({'status': False, 'msg': 'YAML为空'})
+
+            new_obj = yaml.safe_load(yaml_content)
+
+            if kind == 'pvc':
+                core_v1.replace_namespaced_persistent_volume_claim(name, namespace, new_obj)
+            elif kind == 'pv':
+                core_v1.replace_persistent_volume(name, new_obj)
+            elif kind == 'sc':
+                # StorageClass 通常不支持 replace (immutable)，建议提示用户删除重建
+                # 这里尝试 patch
+                storage_v1.patch_storage_class(name, new_obj)
+
+            return JsonResponse({'status': True, 'msg': '更新成功'})
+
+    except Exception as e:
+        return JsonResponse({'status': False, 'msg': str(e)})
+
+    return JsonResponse({'status': False, 'msg': 'Unknown Action'})
+
+
+# ==========================================
+# 11. ConfigMap 配置管理
+# ==========================================
+
+@login_required
+def configmap_list(request):
+    """ConfigMap 列表"""
+    ctx = get_common_context(request)
+    if ctx['error']: return render(request, 'k8s/configmap_list.html', ctx)
+
+    try:
+        if ctx['current_namespace']:
+            cms = ctx['core_v1'].list_namespaced_config_map(ctx['current_namespace']).items
+        else:
+            cms = ctx['core_v1'].list_config_map_for_all_namespaces().items
+
+        data = []
+        for cm in cms:
+            # 简单统计 Keys 数量
+            keys = list(cm.data.keys()) if cm.data else []
+            data.append({
+                'name': cm.metadata.name,
+                'namespace': cm.metadata.namespace,
+                'keys_count': len(keys),
+                'keys_str': ', '.join(keys[:3]) + ('...' if len(keys) > 3 else ''),
+                'age': cm.metadata.creation_timestamp
+            })
+        ctx['cms'] = data
+    except Exception as e:
+        ctx['error'] = str(e)
+
+    return render(request, 'k8s/configmap_list.html', ctx)
+
+
+@login_required
+@csrf_exempt
+def configmap_api(request):
+    """[AJAX] ConfigMap 增删改查 + 历史 + 热更新"""
+    setup_custom_yaml()
+    if request.method == 'POST':
+        action = request.POST.get('action')
+        cluster_id = request.POST.get('cluster_id')
+        ns = request.POST.get('namespace')
+        name = request.POST.get('name')
+
+        core_v1, apps_v1, _, err, _ = get_k8s_client(cluster_id)
+        if err: return JsonResponse({'status': False, 'msg': err})
+
+        # --- 1. 获取详情 / 历史 ---
+        if action == 'get':
+            try:
+                cm = core_v1.read_namespaced_config_map(name, ns)
+                # 转为 YAML 供编辑器使用
+                raw_data = cm.data if cm.data else {}
+                import  yaml
+                yaml_data = yaml.dump(
+                    raw_data,
+                    default_flow_style=False,
+                    allow_unicode=True,
+                    sort_keys=False  # 保持 Key 的顺序
+                )
+                return JsonResponse({'status': True, 'data': yaml_data})
+            except Exception as e:
+                return JsonResponse({'status': False, 'msg': str(e)})
+
+        # --- 2. 保存更新 (含版本控制 & 热更新) ---
+        elif action == 'update':
+            content = request.POST.get('content')
+            auto_restart = request.POST.get('auto_restart') == 'true'
+            remarks = request.POST.get('remarks', 'Update via Web Console')
+
+            try:
+                import yaml
+                new_data = yaml.safe_load(content)  # 解析 YAML
+
+                # A. 获取旧版本并保存历史
+                try:
+                    old_cm = core_v1.read_namespaced_config_map(name, ns)
+                    old_yaml = yaml.dump(old_cm.data if old_cm.data else {}, default_flow_style=False, allow_unicode=True)
+
+                    # 计算新版本号
+                    last_ver = ConfigMapHistory.objects.filter(cluster_id=cluster_id, namespace=ns, name=name).first()
+                    new_ver = (last_ver.version + 1) if last_ver else 1
+
+                    # 存入数据库
+                    ConfigMapHistory.objects.create(
+                        cluster_id=cluster_id, namespace=ns, name=name,
+                        data=old_yaml, version=new_ver,
+                        user=request.user.username, description=remarks
+                    )
+                except Exception as e:
+                    print(f"Warning: Failed to save history: {e}")
+
+                # B. 更新 K8s ConfigMap
+                old_cm.data = new_data
+                core_v1.replace_namespaced_config_map(name, ns, old_cm)
+
+                msg = "配置已更新"
+
+                # C. 热更新 (滚动重启关联 Deployment)
+                if auto_restart:
+                    restarted = _trigger_rolling_update(apps_v1, ns, name)
+                    if restarted:
+                        msg += f"，并触发了 {len(restarted)} 个应用的滚动更新"
+                    else:
+                        msg += "，但未发现直接引用该配置的 Deployment"
+
+                return JsonResponse({'status': True, 'msg': msg})
+            except Exception as e:
+                return JsonResponse({'status': False, 'msg': str(e)})
+
+        # --- 3. 获取历史列表 ---
+        elif action == 'history_list':
+            hists = ConfigMapHistory.objects.filter(
+                cluster_id=cluster_id, namespace=ns, name=name
+            ).values('id', 'version', 'created_at', 'user', 'description')[:10]  # 取最近10条
+            return JsonResponse({'status': True, 'data': list(hists)})
+
+        # --- 4. 获取特定历史版本内容 (用于 Diff) ---
+        elif action == 'get_history_content':
+            hid = request.POST.get('history_id')
+            hist = ConfigMapHistory.objects.get(id=hid)
+            return JsonResponse({'status': True, 'data': hist.data})
+
+    return JsonResponse({'status': False})
+
+
+def _trigger_rolling_update(apps_v1, namespace, cm_name):
+    """
+    查找并重启引用了指定 ConfigMap 的 Deployments
+    """
+    restarted_apps = []
+    deps = apps_v1.list_namespaced_deployment(namespace).items
+
+    for d in deps:
+        is_used = False
+        containers = d.spec.template.spec.containers
+        volumes = d.spec.template.spec.volumes
+
+        # 1. 检查 envFrom (configMapRef)
+        for c in containers:
+            if c.env_from:
+                for env in c.env_from:
+                    if env.config_map_ref and env.config_map_ref.name == cm_name:
+                        is_used = True;
+                        break
+            if is_used: break
+
+        # 2. 检查 volumes (configMap)
+        if not is_used and volumes:
+            for v in volumes:
+                if v.config_map and v.config_map.name == cm_name:
+                    is_used = True;
+                    break
+
+        # 3. 执行重启 (Patch Annotation)
+        if is_used:
+            body = {
+                'spec': {
+                    'template': {
+                        'metadata': {
+                            'annotations': {
+                                'kubectl.kubernetes.io/restartedAt': datetime.datetime.utcnow().isoformat()
+                            }
+                        }
+                    }
+                }
+            }
+            apps_v1.patch_namespaced_deployment(d.metadata.name, namespace, body)
+            restarted_apps.append(d.metadata.name)
+
+    return restarted_apps
+
+
+# ==========================================
+# 12. 镜像管理 (ImageOps)
+# ==========================================
+
+@login_required
+@csrf_exempt
+def node_image_ops(request):
+    """[AJAX] 节点镜像操作：清理 / 预热"""
+    if request.method != 'POST': return JsonResponse({'status': False})
+
+    action = request.POST.get('action')
+    cluster_id = request.POST.get('cluster_id')
+
+    core_v1, apps_v1, _, err, _ = get_k8s_client(cluster_id)
+    if err: return JsonResponse({'status': False, 'msg': err})
+
+    # --- 1. 单节点清理悬空镜像 (SSH) ---
+    if action == 'clean':
+        node_name = request.POST.get('node_name')
+        try:
+            # A. 获取节点 IP (InternalIP)
+            node = core_v1.read_node(node_name)
+            node_ip = None
+            for addr in node.status.addresses:
+                if addr.type == 'InternalIP':
+                    node_ip = addr.address
+                    break
+
+            if not node_ip:
+                return JsonResponse({'status': False, 'msg': '无法获取节点 InternalIP'})
+
+            # B. 匹配 CMDB Server 资产
+            server = Server.objects.filter(ip_address=node_ip).first()
+            if not server:
+                return JsonResponse({'status': False,
+                                     'msg': f'CMDB 中未找到 IP 为 {node_ip} 的服务器，无法建立 SSH 连接执行清理。请先在资产管理中录入该节点。'})
+
+            # C. SSH 执行清理命令 (兼容 containerd 和 docker)
+            client = get_secure_ssh_client(server, timeout=10)
+
+            # 命令解释：
+            # 1. 尝试 crictl (k8s 推荐): crictl rmi --prune
+            # 2. 失败则尝试 docker: docker image prune -f
+            cmd = "crictl rmi --prune 2>/dev/null || docker image prune -f"
+
+            stdin, stdout, stderr = client.exec_command(cmd)
+            exit_code = stdout.channel.recv_exit_status()
+            out = stdout.read().decode().strip()
+            err_msg = stderr.read().decode().strip()
+            client.close()
+
+            if exit_code == 0 or "Deleted" in out or "Total reclaimed" in out:
+                return JsonResponse({'status': True, 'msg': f"清理成功:\n{out}"})
+            else:
+                return JsonResponse({'status': False, 'msg': f"清理可能失败 (Code {exit_code}):\n{err_msg}\n{out}"})
+
+        except Exception as e:
+            return JsonResponse({'status': False, 'msg': f"执行异常: {str(e)}"})
+
+    # --- 2. 镜像预热 (DaemonSet) ---
+    elif action == 'prewarm':
+        image = request.POST.get('image')
+        if not image: return JsonResponse({'status': False, 'msg': '请输入镜像地址'})
+
+        try:
+            # 创建一个 DaemonSet，拉取镜像后休眠
+            # 使用时间戳防止命名冲突
+            import time
+            from kubernetes import client
+            name = f"prewarm-{int(time.time())}"
+
+            ds_body = client.V1DaemonSet(
+                api_version="apps/v1",
+                kind="DaemonSet",
+                metadata=client.V1ObjectMeta(
+                    name=name,
+                    namespace='default',
+                    labels={'app': name, 'role': 'image-prewarm'}
+                ),
+                spec=client.V1DaemonSetSpec(
+                    selector=client.V1LabelSelector(match_labels={'app': name}),
+                    template=client.V1PodTemplateSpec(
+                        metadata=client.V1ObjectMeta(labels={'app': name}),
+                        spec=client.V1PodSpec(
+                            containers=[client.V1Container(
+                                name='prewarm',
+                                image=image,
+                                # 拉取成功后如果不运行任何东西会 CrashLoopBackOff，所以 echo 一句然后 sleep
+                                command=["/bin/sh", "-c", "echo 'Image Pulled Successfully'; sleep 3600"],
+                                resources=client.V1ResourceRequirements(limits={'cpu': '10m', 'memory': '20Mi'})
+                            )],
+                            # 关键：容忍所有污点，确保 Master 节点也能预热
+                            tolerations=[client.V1Toleration(operator="Exists")]
+                        )
+                    )
+                )
+            )
+
+            apps_v1.create_namespaced_daemon_set('default', ds_body)
+
+            return JsonResponse({
+                'status': True,
+                'msg': f'预热任务 [{name}] 已下发！\n\nK8s 正在所有节点拉取镜像 [{image}]。\n请稍后在 DaemonSet 列表中查看进度，确认全部 Ready 后请手动删除该任务。'
+            })
+
+        except Exception as e:
+            return JsonResponse({'status': False, 'msg': str(e)})
+
+    return JsonResponse({'status': False, 'msg': 'Unknown Action'})
