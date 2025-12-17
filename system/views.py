@@ -138,7 +138,7 @@ def dashboard(request):
         'net_in', 'net_out', 'disk_usage',
         'disk_read_rate', 'disk_write_rate'
     ]
-
+    has_agent = True
     if server_id:
         # === 单机视图 ===
         # 使用 base_qs.get 确保用户不能通过 URL 暴力遍历访问无权查看的主机
@@ -157,16 +157,30 @@ def dashboard(request):
             'cores': current_server.cpu_cores,
             'load': load_val,
             'uptime': 'Running',
-            'ip': current_server.ip_address
+            'ip': current_server.ip_address,
+            'has_agent': has_agent,
         }
+        if has_agent:
+            latest_metric = current_server.metrics.first()
+            if latest_metric:
+                cpu_val = latest_metric.cpu_usage
+                mem_val = latest_metric.mem_usage
+                load_val = latest_metric.load_1min
+                sys_info['load'] = load_val
+            else:
+                sys_info['load'] = 0
         # 获取该机器的趋势数据
-        trend_qs = current_server.metrics.values(*metric_fields).order_by('-created_at')[:20][::-1]
+            trend_qs = current_server.metrics.values(*metric_fields).order_by('-created_at')[:20][::-1]
+        else:
+            # 未安装 Agent，数据置空
+            sys_info['load'] = '-'
+            trend_qs = []
 
     else:
         # === 集群平均视图 ===
         # 仅统计用户有权查看的 Running 服务器
-        metrics_list = [s.metrics.first() for s in all_servers if s.metrics.exists()]
-
+        agent_servers = all_servers.filter(use_agent=True)
+        metrics_list = [s.metrics.first() for s in agent_servers if s.metrics.exists()]
         if metrics_list:
             count = len(metrics_list)
             cpu_val = sum(m.cpu_usage for m in metrics_list) / count
@@ -180,15 +194,14 @@ def dashboard(request):
             'cores': sum(s.cpu_cores for s in all_servers),  # 仅统计可见核心数
             'load': round(load_val, 2),
             'uptime': f"{all_servers.count()} Nodes",
-            'ip': '-'
+            'ip': '-',
+            'has_agent': True
         }
 
         # 趋势图：只显示用户有权查看的服务器产生的指标数据
         # 注意：这里简单取了所有可见服务器的最新20条记录（混合），
         # 严谨做法是按时间聚合 avg()，但为保持代码简单暂不修改聚合逻辑，仅做权限过滤
-        trend_qs = ServerMetric.objects.filter(server__in=all_servers).values(*metric_fields).order_by('-created_at')[
-                   :20][::-1]
-
+        trend_qs = ServerMetric.objects.filter(server__in=agent_servers).values(*metric_fields).order_by('-created_at')[:20][::-1]
     # 计算健康度
     system_health = ((100 - cpu_val) + (100 - mem_val)) / 2
     if system_health < 0: system_health = 0

@@ -76,8 +76,8 @@
             </a>
           </li>
 
-          <li class="nav-item {% if '/cmdb/' in request.path or '/java/' in request.path %}menu-open{% endif %}">
-            <a href="#" class="nav-link {% if '/cmdb/' in request.path or '/java/' in request.path %}active{% endif %}">
+          <li class="nav-item {% if '/cmdb/' in request.path or '/java/' in request.path or 'ssl' in request.path %}menu-open{% endif %}">
+            <a href="#" class="nav-link {% if '/cmdb/' in request.path or '/java/' in request.path or 'ssl' in request.path %}active{% endif %}">
               <i class="nav-icon fas fa-server"></i>
               <p>服务器管理 <i class="right fas fa-angle-left"></i></p>
             </a>
@@ -198,8 +198,8 @@
           </li>
 
           {% if request.user.is_superuser %}
-          <li class="nav-item {% if '/sys/' in request.path or '/ai/models/' in request.path %}menu-open{% endif %}">
-            <a href="#" class="nav-link {% if '/sys/' in request.path or '/ai/models/' in request.path %}active{% endif %}">
+          <li class="nav-item {% if '/sys/' in request.path or '/ai/models/' in request.path or 'high-risk' in request.path %}menu-open{% endif %}">
+            <a href="#" class="nav-link {% if '/sys/' in request.path or '/ai/models/' in request.path or 'high-risk' in request.path %}active{% endif %}">
               <i class="nav-icon fas fa-cogs"></i>
               <p>系统设置 <i class="right fas fa-angle-left"></i></p>
             </a>

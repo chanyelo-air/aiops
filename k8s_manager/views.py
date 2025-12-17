@@ -712,6 +712,7 @@ def node_cordon(request):
         return JsonResponse({'status': False, 'msg': str(e)})
 
 
+
 @login_required
 @csrf_exempt
 def node_drain(request):
@@ -743,8 +744,10 @@ def node_drain(request):
                 skipped += 1
                 continue
 
-            # 跳过静态 Pod (Mirror Pod)
-            if "kubernetes.io/config.source" in pod.metadata.annotations:
+            # [关键修复] 跳过静态 Pod (Mirror Pod)
+            # pod.metadata.annotations 可能为 None，需要先处理为字典
+            annotations = pod.metadata.annotations or {}
+            if "kubernetes.io/config.source" in annotations:
                 skipped += 1
                 continue
 
@@ -1462,9 +1465,8 @@ def workload_describe(request):
                 lines.append(f"Unschedulable: {spec.unschedulable}")
 
         elif kind == 'Deployment':
-            lines.append(
-                f"\nReplicas: {spec.replicas} desired | {status.updated_replicas} updated | {status.total_replicas} total | {status.available_replicas} available | {status.unavailable_replicas or 0} unavailable")
 
+            lines.append(f"\nReplicas: {spec.replicas} desired | {status.updated_replicas} updated | {status.replicas} total | {status.available_replicas} available | {status.unavailable_replicas or 0} unavailable")
         elif kind == 'Pod':
             lines.append(f"\nPhase: {status.phase}")
             lines.append(f"IP: {status.pod_ip}")
