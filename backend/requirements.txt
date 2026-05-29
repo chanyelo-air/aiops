@@ -1,0 +1,17 @@
+flask
+flask-cors
+flask-sqlalchemy
+flask-login
+flask-socketio
+flask-migrate
+werkzeug
+paramiko
+psutil
+requests
+PyYAML
+openpyxl
+pyte
+redis
+cryptography
+eventlet
+gunicorn
